@@ -1,4 +1,6 @@
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Modified in 2026 by the AGN authors: AGN (PPOTrainer._agn and the methods next to it, the stop at the plateau detector's
+# fire step in fit, and the critic's rows in _update_critic). See verl/trainer/ppo/agn.py and examples/agn/README.md.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -266,6 +268,7 @@ class PPOTrainer(ABC):
             critic_cfg: CriticConfig = omega_conf_to_dataclass(self.config.critic)
             critic_cfg.engine.infer_max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
             critic_cfg.engine.max_token_len_per_gpu = critic_cfg.ppo_infer_max_token_len_per_gpu
+            self._critic_engine_cfg = critic_cfg.engine  # AGN: _agn_critic_batch reads its micro-batching
 
             # Wire the critic profiler config via the hydra path (real dataclass tool_config), so the
             # standalone critic TrainingWorker gets a working DistProfiler instead of a silent no-op.
@@ -478,9 +481,15 @@ class PPOTrainer(ABC):
                 self._stop_profiling()
 
                 # 2. save checkpoint
-                if self.config.trainer.save_freq > 0 and (
+                regular_save = self.config.trainer.save_freq > 0 and (
                     is_last_step or self.global_steps % self.config.trainer.save_freq == 0
-                ):
+                )
+                if regular_save:
+                    with marked_timer("save_checkpoint", self.timing_raw, color="green"):
+                        self._save_checkpoint()
+                # AGN, GRPO_AG_TRIGGER_STOP=1: the plateau detector fired at this step (see _agn); its checkpoint is saved
+                agn_stop = bool(getattr(self, "_trig_stop", False))
+                if agn_stop and not regular_save:
                     with marked_timer("save_checkpoint", self.timing_raw, color="green"):
                         self._save_checkpoint()
 
@@ -523,6 +532,15 @@ class PPOTrainer(ABC):
             if is_last_step:
                 self._shutdown_dump_executor()
                 pprint(f"Final validation metrics: {last_val_metrics}")
+                progress_bar.close()
+                return
+            if agn_stop:
+                # AGN: the base stage stops after the fire step's checkpoint; AGN (or the unchanged run) resumes from it
+                self._shutdown_dump_executor()
+                pprint(
+                    f"[agn] GRPO_AG_TRIGGER_STOP: stopped after step {self.global_steps - 1}, the plateau detector's fire "
+                    f"step; AGN resumes from its checkpoint"
+                )
                 progress_bar.close()
                 return
 
@@ -1783,6 +1801,10 @@ class PPOTrainer(ABC):
             config=self.config.algorithm,
         )
 
+        # AGN: the plateau detector, and from the step after it fires the answer reallocation and the second-moment
+        # correction, on this step's advantages (in place). Nothing happens unless its environment variables are set.
+        self._agn(data, batch, metrics)
+
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
         if self.config.algorithm.use_kl_in_reward:
@@ -1801,10 +1823,302 @@ class PPOTrainer(ABC):
 
         return batch
 
+    # ---- AGN: Algorithms 1 to 3 of "Beyond Chance" (verl/trainer/ppo/agn.py, examples/agn/README.md) ------------------------
+    # The environment variables (examples/agn/run_agn.sh sets them):
+    #   GRPO_AG_TRIGGER="entropy:frac=0.05,window=20,ema=0.1,warm=3"   the plateau detector, on every step
+    #   GRPO_AG_TRIGGER_FILE=<path>      the detector's state, written every step and read on a resume
+    #   GRPO_AG_TRIGGER_STOP=1           stop after the fire step's checkpoint (the base stage)
+    #   GRPO_AG_LR_MULT_FILE=<path>      the second-moment correction's factor and EMAs, read by refnorm_adamw.LrMultAdamW
+    #   GRPO_AG_LR_MULT_FEED=<n / G>     without AGN (PPO's and DAPO's base stage, the unchanged run after a base stage): the
+    #                                    update's own sum is fed to both EMAs (factor 1), in the units of AGN's update
+    #                                    (n answers sampled per prompt there, G here), so that AGN can continue them
+    #   GRPO_ADAPTIVE_G="screen=4,budget=512,ref_g=8"   AGN from the step after the fire step (DAPO adds ",std=1,ref_ds=1").
+    #                                    Before it, Dr. GRPO runs the warm rule: the base algorithm on the first G of the
+    #                                    n answers. PPO and DAPO must reach the switch through their base stage.
+    #   GRPO_AG_LR_MULT_BETA2=<b>        optional: the EMAs' weight (default: the actor's AdamW beta_2)
+    # Metrics are logged under continual/ (the names of the paper's runs).
+    def _agn(self, data: DataProto, batch: KVBatchMeta, metrics: dict) -> None:
+        trig_spec = os.environ.get("GRPO_AG_TRIGGER", "").strip()
+        ag_spec = os.environ.get("GRPO_ADAPTIVE_G", "").strip()
+        feed = os.environ.get("GRPO_AG_LR_MULT_FEED", "").strip()
+        if not (trig_spec or ag_spec or feed):
+            return
+        from verl.trainer.ppo.agn import EntropyTrigger, agn_update, feed_energy, noise_ema, parse_spec, parse_trigger
+
+        if not trig_spec:
+            raise ValueError("AGN: GRPO_ADAPTIVE_G and GRPO_AG_LR_MULT_FEED need the plateau detector (GRPO_AG_TRIGGER)")
+        if ag_spec and feed:
+            raise ValueError("AGN: GRPO_AG_LR_MULT_FEED is for runs without AGN (the base stage, the unchanged run); "
+                             "leave it unset with GRPO_ADAPTIVE_G")
+        mult_file = os.environ.get("GRPO_AG_LR_MULT_FILE", "").strip()
+        if (ag_spec or feed) and not mult_file:
+            raise ValueError("AGN: the second-moment correction needs GRPO_AG_LR_MULT_FILE (and the LrMultAdamW optimizer)")
+        step = int(self.global_steps)
+        adv_t = data.batch["advantages"]
+        n_rows = adv_t.shape[0]
+        npm = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+        if len(npm) != n_rows:
+            npm = np.ones(n_rows, dtype=bool)
+        mode = "ppo" if str(self.config.algorithm.adv_estimator).lower() == "gae" else "grpo"
+        try:
+            beta2 = float(self.config.actor_rollout_ref.actor.optim.betas[1])
+        except Exception:
+            beta2 = 0.999
+        beta2 = float(os.environ.get("GRPO_AG_LR_MULT_BETA2", "").strip() or beta2)
+
+        # 1. the plateau detector, on this step's per-token entropy: the logged actor/entropy (computed with the old log
+        # probabilities and aggregated as the loss is) rescaled to tokens, so that the answer length does not move it
+        trig_opts = parse_trigger(trig_spec)
+        trig_file = os.environ.get("GRPO_AG_TRIGGER_FILE", "").strip()
+        trig = getattr(self, "_ag_trigger", None)
+        if trig is None:
+            trig = EntropyTrigger(trig_opts)
+            if self.global_steps > 1 and trig_file and os.path.exists(trig_file):
+                with open(trig_file) as f:
+                    trig = EntropyTrigger.from_text(f.read(), trig_opts)
+                print(f"[agn] GRPO_AG_TRIGGER: resumed at step {step}; state continued from the file's step {trig.last_step} "
+                      f"(fired at {trig.fired_step})", flush=True)
+                # a resume from a checkpoint older than the file: the firing is undone so that it happens again at its own
+                # step (the EMA state is kept; it cannot be rolled back)
+                if trig.fired_step is not None and trig.fired_step >= step:
+                    print(f"[agn] GRPO_AG_TRIGGER: the file's firing at step {trig.fired_step} is after the resumed step "
+                          f"{step - 1}: cleared, the detector decides again", flush=True)
+                    trig.fired_step = None
+                if trig.last_step is not None and trig.last_step > step - 1:
+                    trig.last_step = step - 1
+            self._ag_trigger = trig
+        rm_f = data.batch["response_mask"].float()
+        n_tok = float(rm_f.sum().item())
+        actor_cfg = self.config.actor_rollout_ref.actor
+        agg_mode = str(getattr(actor_cfg, "loss_agg_mode", ""))
+        h_tok, h_src = None, "metric"
+        if "actor/entropy" in metrics and n_tok > 0:
+            m_ent = float(metrics["actor/entropy"])
+            n_rows_all = int(rm_f.shape[0])
+            if agg_mode == "seq-mean-token-sum-norm":
+                h_tok = m_ent * float(getattr(actor_cfg, "loss_scale_factor", 1.0)) * n_rows_all / n_tok
+            elif agg_mode == "seq-mean-token-sum":
+                h_tok = m_ent * n_rows_all / n_tok
+            else:
+                h_tok = m_ent
+        if h_tok is None and "old_log_probs" in data.batch and n_tok > 0:
+            h_tok = float(-(data.batch["old_log_probs"].float() * rm_f).sum().item() / n_tok)
+            h_src = "mc"
+        if h_tok is not None:
+            _, tinfo = trig.update(step, h_tok)
+            if trig_file:
+                os.makedirs(os.path.dirname(os.path.abspath(trig_file)), exist_ok=True)
+                tmp = trig_file + ".tmp"
+                with open(tmp, "w") as f:
+                    f.write(trig.to_text())
+                os.replace(tmp, trig_file)
+            metrics["continual/trigger_entropy"] = h_tok
+            metrics["continual/trigger_ema"] = tinfo["ema"]
+            metrics["continual/trigger_consumed"] = tinfo["consumed"]
+            metrics["continual/trigger_window_share"] = tinfo["window_share"]
+            metrics["continual/ag_trigger_fired"] = int(trig.fired)
+            metrics["continual/ag_trigger_step"] = tinfo["fired_step"] if tinfo["fired_step"] is not None else -1
+            if not getattr(self, "_trig_logged", False):
+                print(f"[agn] GRPO_AG_TRIGGER={trig_spec}: step {step}, per-token entropy {h_tok:.4f} ({h_src}; {agg_mode}), "
+                      f"h0 {tinfo['h0']:.4f}", flush=True)
+                self._trig_logged = True
+            if trig.fired and not getattr(self, "_trig_fired_logged", False):
+                print(f"[agn] GRPO_AG_TRIGGER fired at step {tinfo['fired_step']}: entropy ema {tinfo['ema']:.4f} of h0 "
+                      f"{tinfo['h0']:.4f} (used {tinfo['consumed']:.4f}; last window {tinfo['window_share']:.3f} of it)",
+                      flush=True)
+                self._trig_fired_logged = True
+        else:
+            print(f"[agn] GRPO_AG_TRIGGER: step {step}: no entropy available (metric and old_log_probs missing); state "
+                  f"unchanged", flush=True)
+        if trig.fired and os.environ.get("GRPO_AG_TRIGGER_STOP", "").strip() == "1":
+            if trig.fired_step != step:
+                raise RuntimeError(
+                    f"GRPO_AG_TRIGGER_STOP: the detector fired at step {trig.fired_step}, before this step {step}; the base "
+                    f"stage stops at its fire step and is not resumed past it (the AGN stage resumes from that checkpoint)")
+            self._trig_stop = True
+            metrics["continual/trigger_stop"] = 1
+            print(f"[agn] GRPO_AG_TRIGGER_STOP: step {step} is trained as the steps before it; its checkpoint is saved and "
+                  f"training stops (AGN switches on at step {step + 1})", flush=True)
+        on = trig.fired and step > trig.fired_step       # AGN from the step after the fire step
+
+        # 2. without AGN (PPO's and DAPO's base stage, the unchanged run after a base stage): the update's own sum, in the units
+        # of AGN's update, fed to both EMAs (the factor stays 1)
+        if feed:
+            adv_fd = adv_t.float()
+            if mode == "ppo":
+                e_fd = (adv_fd ** 2).sum(dim=-1)              # the row's own sum over tokens, as agn.ppo_energies
+            else:
+                rm_fd = data.batch["response_mask"].float()   # the row's (constant) advantage, squared
+                e_fd = (adv_fd ** 2 * rm_fd).sum(dim=-1) / rm_fd.sum(dim=-1).clamp(min=1.0)
+            e_fd = e_fd.cpu().numpy()
+            s_fd = feed_energy(e_fd[npm], float(feed))
+            state = self._agn_ema_state(mult_file)
+            state, _, _ = noise_ema(state, s_fd, s_fd, beta2)
+            self._ag_lr_ema = state
+            self._agn_write_factor(mult_file, step, 1.0, state)
+            metrics["continual/feed_energy"] = s_fd
+            metrics["continual/trigger_lr_mult"] = 1.0
+            if not getattr(self, "_feed_logged", False):
+                print(f"[agn] GRPO_AG_LR_MULT_FEED={feed}: step {step}: sum {s_fd:.4e} fed to both EMAs (beta2 {beta2}); "
+                      f"factor 1", flush=True)
+                self._feed_logged = True
+            return
+        if not ag_spec:
+            return
+
+        # 3. AGN's update (on) or the warm rule (Dr. GRPO before the switch), and the second-moment correction
+        opts = parse_spec(ag_spec)
+        if mode == "grpo" and bool(opts["std"]) != bool(self.config.algorithm.get("norm_adv_by_std_in_grpo", True)):
+            raise ValueError(f"AGN: std={opts['std']} must match algorithm.norm_adv_by_std_in_grpo (std=1 is DAPO's)")
+        if not on and (mode == "ppo" or opts["std"]):
+            raise RuntimeError(
+                f"AGN on {'PPO' if mode == 'ppo' else 'DAPO'}: step {step} is before the switch. Run the base stage first "
+                f"(examples/agn/run_agn.sh STAGE=base); it stops at the fire step and AGN resumes from its checkpoint")
+        score = data.batch["token_level_scores"].sum(dim=-1).float().cpu().numpy()
+        row_energy = (adv_t.float() ** 2).sum(dim=-1).cpu().numpy() if mode == "ppo" else None   # before the multipliers
+        adv_new, info, s_agn, s_base = agn_update(
+            data.non_tensor_batch["uid"], score, npm, opts, on, step, mode, n_gen=int(self.config.actor_rollout_ref.rollout.n),
+            row_energy=row_energy,
+        )
+        if mode == "ppo":
+            # multipliers on PPO's own per-token advantages; the returns stay the critic's targets
+            adv_t.mul_(torch.as_tensor(adv_new, dtype=adv_t.dtype, device=adv_t.device).unsqueeze(-1))
+            self._ag_critic_rows = (list(batch.keys), np.asarray(info["generated"], dtype=bool))
+            metrics["continual/ag_rows_generated"] = int(np.asarray(info["generated"]).sum())
+        else:
+            ret_t = data.batch["returns"] if "returns" in data.batch.keys() else None
+            same = ret_t is not None and ret_t.data_ptr() == adv_t.data_ptr()
+            rm = data.batch["response_mask"].to(adv_t.dtype)
+            new_t = torch.as_tensor(adv_new, dtype=adv_t.dtype, device=adv_t.device).unsqueeze(-1) * rm
+            adv_t.copy_(new_t)
+            if ret_t is not None and not same:
+                ret_t.copy_(new_t.to(ret_t.dtype))
+        state = self._agn_ema_state(mult_file)
+        state, var_ema, factor = noise_ema(state, s_agn, s_base, beta2)
+        self._ag_lr_ema = state
+        self._agn_write_factor(mult_file, step, factor, state)
+        var_step = s_agn / s_base if s_base > 0.0 else 1.0
+        metrics["continual/ag_noise_var_ratio"] = var_step
+        metrics["continual/ag_lr_mult_step"] = float(np.sqrt(var_step))
+        metrics["continual/ag_noise_var_ratio_ema"] = var_ema
+        metrics["continual/ag_lr_mult"] = factor
+        if "ref_ds_groups" in info:
+            metrics["continual/ag_ref_ds_groups"] = info["ref_ds_groups"]
+            metrics["continual/ag_ref_ds_mixed"] = info["ref_ds_mixed"]
+        metrics["continual/ag_on"] = int(on)
+        metrics["continual/ag_groups"] = info["groups"]
+        metrics["continual/ag_decided"] = info["decided"]
+        metrics["continual/ag_decided_right"] = info["decided_right"]
+        metrics["continual/ag_decided_wrong"] = info["decided_wrong"]
+        metrics["continual/ag_live"] = info["live"]
+        metrics["continual/ag_a_live"] = info["a_live"]
+        metrics["continual/ag_false_stops"] = info["false_stops"]
+        metrics["continual/ag_g_live_mean"] = float(np.mean(info["g_live"])) if info["g_live"] else 0.0
+        metrics["continual/ag_budget_used"] = info["budget_used"]
+        metrics["continual/ag_rows_kept"] = info["rows_kept"]
+        flag = "_ag_logged_on" if on else "_ag_logged_warm"
+        if not getattr(self, flag, False):
+            if on:
+                print(
+                    f"[agn] GRPO_ADAPTIVE_G={ag_spec} ({'PPO: multipliers on the per-token advantages, decided prompts dropped' if mode == 'ppo' else 'advantages rewritten'}): "
+                    f"step {step}, {info['groups']} prompts: {info['decided']} decided ({info['decided_right']} all right at "
+                    f"{opts['screen']}, {info['decided_wrong']} all wrong; {info['false_stops']} of them mixed in their first "
+                    f"{opts['ref_g']}, {info['a_live']} prompts mixed there in all), {info['live']} undecided with G_q = "
+                    f"{sorted(set(info['g_live']))}, answers used {info['budget_used']} of {opts['budget']}, {info['rows_kept']} "
+                    f"of {int(npm.sum())} rows carry a gradient; factor {factor:.3f}",
+                    flush=True,
+                )
+            else:
+                print(
+                    f"[agn] GRPO_ADAPTIVE_G warm rule, step {step}: every prompt trains its first {opts['ref_g']} answers at "
+                    f"the base algorithm's weight ({info['rows_kept']} of {int(npm.sum())} rows); factor {factor:.3f}",
+                    flush=True,
+                )
+            setattr(self, flag, True)
+
+    def _agn_ema_state(self, mult_file):
+        """The two EMAs of the second-moment correction: this run's, or on the first update of a resumed run, the file's."""
+        state = getattr(self, "_ag_lr_ema", None)
+        if state is None and self.global_steps > 1:
+            from verl.trainer.ppo.agn import read_lr_mult_file
+
+            got = read_lr_mult_file(mult_file)
+            if got is not None and got[2] is not None:
+                state = (got[2], got[3])
+                print(f"[agn] GRPO_AG_LR_MULT_FILE: resumed at step {self.global_steps}; EMAs continued from the file's step "
+                      f"{got[0]} (factor there {got[1]:.3f})", flush=True)
+        return state
+
+    @staticmethod
+    def _agn_write_factor(mult_file, step, factor, state):
+        os.makedirs(os.path.dirname(os.path.abspath(mult_file)), exist_ok=True)
+        tmp = mult_file + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f"{step} {factor:.6f} {state[0]:.6e} {state[1]:.6e} ema\n")
+        os.replace(tmp, mult_file)
+
+    def _agn_critic_on(self) -> bool:
+        """AGN on PPO: the critic trains on the answers AGN draws (see _agn_critic_batch)."""
+        return bool(os.environ.get("GRPO_ADAPTIVE_G", "").strip()) and (
+            str(self.config.algorithm.adv_estimator).lower() == "gae"
+        )
+
+    def _agn_critic_batch(self, batch: KVBatchMeta, n_mini: int, metrics: dict) -> KVBatchMeta:
+        """AGN on PPO: the batch the critic trains on, the rows AGN's two-round sampler would have drawn (each decided prompt's
+        screen and each undecided prompt's G_q answers; the budget, 512, at every update where no prompt was limited by its
+        32 sampled answers, as many as PPO's own critic gets). _agn stores them by key. The count is cut to a multiple of
+        n_mini x the data-parallel size (x the critic's micro-batch size if it uses fixed micro-batches) so the workers can
+        split it (agn.critic_row_subset: rows dropped at random, and only at an update where a prompt was limited). The rows
+        are spread over the ranks by length, as _balance_batch spreads the whole batch."""
+        from verl.trainer.ppo.agn import critic_row_subset
+
+        stored = getattr(self, "_ag_critic_rows", None)
+        if stored is None:
+            raise RuntimeError("[agn] AGN on PPO: no generated rows stored for this batch (AGN did not run at this step)")
+        flag = dict(zip(stored[0], stored[1].tolist()))
+        missing = [k for k in batch.keys if k not in flag]
+        if missing:
+            raise RuntimeError(f"[agn] AGN on PPO: {len(missing)} of {len(batch.keys)} rows of this batch have no generated "
+                               f"flag (the stored rows belong to another batch)")
+        generated = np.array([bool(flag[k]) for k in batch.keys], dtype=bool)
+        role, worker_group = "actor", self.actor_rollout_wg
+        if role not in worker_group._dispatch_info:
+            worker_group._dispatch_info[role] = worker_group._query_dispatch_info(role)
+        dp_size = max(worker_group._dispatch_info[role]) + 1
+        eng = getattr(self, "_critic_engine_cfg", None)
+        micro = 1
+        if eng is not None and not getattr(eng, "use_dynamic_bsz", True) and getattr(eng, "micro_batch_size_per_gpu", None):
+            micro = int(eng.micro_batch_size_per_gpu)     # fixed micro-batches: each rank's rows must divide into them
+        idx, dropped = critic_row_subset(generated, n_mini * dp_size * micro, seed=self.global_steps)
+        seqlen = torch.tensor([batch.tags[i]["seq_len"] for i in idx], dtype=torch.int64)
+        parts = get_seqlen_balanced_partitions(calculate_workload(seqlen), k_partitions=dp_size, equal_size=True)
+        order = [int(idx[j]) for part in parts for j in part]
+        sub = KVBatchMeta(
+            keys=[batch.keys[i] for i in order],
+            tags=[batch.tags[i] for i in order],
+            partition_id=batch.partition_id,
+            fields=batch.fields,
+            extra_info=dict(batch.extra_info),
+        )
+        metrics["continual/ag_critic_rows"] = len(order)
+        metrics["continual/ag_critic_rows_dropped"] = int(dropped)
+        if not getattr(self, "_ag_critic_logged", False):
+            print(f"[agn] AGN on PPO: step {self.global_steps}: the critic trains on the {len(order)} generated rows of "
+                  f"{len(batch.keys)} ({int(generated.sum())} generated, {int(dropped)} dropped for the {dp_size} ranks"
+                  f"{'' if micro == 1 else f' x micro-batch {micro}'}), {n_mini} mini-batch(es)", flush=True)
+            self._ag_critic_logged = True
+        return sub
+
     def _update_critic(self, batch: KVBatchMeta, metrics: dict) -> KVBatchMeta:
         """Update the critic network."""
         ppo_mini_batch_size = self.config.critic.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
+        critic_batch = batch
+        if self._agn_critic_on():
+            # AGN on PPO: the critic trains on the generated rows only, in as many mini-batches as PPO's critic takes
+            n_mini = max(1, int(self.config.data.train_batch_size) // int(self.config.critic.ppo_mini_batch_size))
+            critic_batch = self._agn_critic_batch(batch, n_mini, metrics)
+            ppo_mini_batch_size = len(critic_batch.keys) // n_mini
         extra_info = {
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
@@ -1813,9 +2127,9 @@ class PPOTrainer(ABC):
             "dataloader_kwargs": {"shuffle": self.config.critic.shuffle},
             "temperature": self.config.actor_rollout_ref.rollout.temperature,
         }
-        batch.extra_info.update(extra_info)
+        critic_batch.extra_info.update(extra_info)
 
-        output: DataProtoFuture = self.critic_wg.train_mini_batch(batch)
+        output: DataProtoFuture = self.critic_wg.train_mini_batch(critic_batch)
         output: TensorDict = output.get()
         output = rename_dict(output["metrics"], "critic/")
         output["perf/mfu/critic"] = output.pop("critic/mfu")

@@ -1,4 +1,5 @@
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
+# Modified in 2026 by the AGN authors: optional stop strings for training rollouts ($VERL_ROLLOUT_STOP_V1).
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -16,6 +17,7 @@
 """TransferQueue adapter for AgentLoopManager and AgentLoopWorker"""
 
 import asyncio
+import json
 import logging
 import os
 from typing import Any
@@ -68,6 +70,10 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             repetition_penalty=1.0,
             logprobs=config.calculate_log_probs,
         )
+        # AGN release: stop strings for training rollouts, opt-in through $VERL_ROLLOUT_STOP_V1 (a JSON list).
+        # examples/agn/grpo_v1_overrides.sh sets it for Llama models only.
+        if os.environ.get("VERL_ROLLOUT_STOP_V1"):
+            sampling_params["stop"] = json.loads(os.environ["VERL_ROLLOUT_STOP_V1"])
 
         # override sampling params for validation
         if validate:
