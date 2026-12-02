@@ -76,6 +76,12 @@ The paper's runs (option paper=1, examples/agn/run_agn.sh PAPER_EMULATION=1). Th
 The estimates of 1, 3 and 4 have the same expected values as the release's, the two entropies of 2 measure the same
 quantity (the one on 32 answers with less noise), and 5 changes the correction's factor by an amount that depends on the
 critic's mean error and on the answer lengths.
+
+The matched cut (Algorithm 4 of the paper, examples/agn/run_agn.sh STAGE=matched) is not part of AGN. It is the run the paper
+compares AGN with: the base algorithm whose learning rate at update t > tau is multiplied by sqrt(b_t), b_t = S^AGN / S^base
+of update t of the AGN run that continued the same base stage (logged as continual/ag_noise_var_ratio). It starts from the
+checkpoint at tau. It needs AGN's run first, so it serves as a reference. read_lr_schedule reads its schedule, which
+examples/agn/matched_cut.py builds from the AGN run's log, and matched_cut_factor gives the factor of a step.
 """
 
 import json
@@ -554,3 +560,59 @@ class EntropyTrigger:
         t.hist = [(int(s), float(e)) for s, e in d["hist"]]
         t.fired_step, t.last_step = d["fired_step"], d["last_step"]
         return t
+
+
+# ---- The matched cut (see the module's docstring) ------------------------------------------------------------------------
+
+
+def _schedule_line(path, n, line):
+    parts = line.split()
+    if len(parts) == 2:
+        try:
+            return int(parts[0]), float(parts[1])
+        except ValueError:
+            pass
+    raise ValueError(f"{path}, line {n}: expected '<step> <factor>', got {line!r}")
+
+
+def read_lr_schedule(path):
+    """The matched cut's schedule: a text file with one "<step> <factor>" per line (blank lines and lines starting with # are
+    skipped), factor = sqrt(b_t) of the AGN run (examples/agn/matched_cut.py writes it). Returns {step: factor}. Raises
+    ValueError on a malformed line, a step listed twice, a factor that is not a finite number > 0, or a file with no step, and
+    OSError when the file cannot be read."""
+    sched = {}
+    with open(path) as f:
+        for n, line in enumerate(f, 1):
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            step, factor = _schedule_line(path, n, line)
+            if step in sched:
+                raise ValueError(f"{path}, line {n}: step {step} is listed twice")
+            if not (np.isfinite(factor) and factor > 0.0):
+                raise ValueError(f"{path}, line {n}: factor {line.split()[1]} is not a finite number > 0")
+            sched[step] = factor
+    if not sched:
+        raise ValueError(f"{path}: no '<step> <factor>' line")
+    return sched
+
+
+def lr_schedule_factor(sched, step):
+    """The schedule's factor for `step`. A step the schedule does not hold raises ValueError, so the run never falls back to
+    another factor."""
+    if step not in sched:
+        raise ValueError(f"the matched cut's schedule holds steps {min(sched)}-{max(sched)} ({len(sched)} steps) and has no "
+                         f"factor for step {step}")
+    return float(sched[step])
+
+
+def matched_cut_factor(sched, step, fired_step):
+    """The matched cut's learning-rate factor at `step`: 1 up to and including the detector's fire step, then the schedule's
+    factor of the step. The schedule must start at the step after the fire step: it comes from the AGN run that continued the
+    same base stage, and that run switched there."""
+    if fired_step is None or step <= fired_step:
+        return 1.0
+    if min(sched) != fired_step + 1:
+        raise ValueError(f"the matched cut's schedule starts at step {min(sched)}, but this run's detector fired at step "
+                         f"{fired_step}: the schedule must come from the AGN run that continued this run's base stage")
+    return lr_schedule_factor(sched, step)

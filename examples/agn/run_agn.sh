@@ -10,14 +10,18 @@
 #     ... OUT=runs/ppo_plain_s0 ALGO=ppo STAGE=plain bash examples/agn/run_agn.sh   # in a new folder: the base algorithm alone
 #     In a copy of a folder whose base stage has stopped, STAGE=plain continues the base algorithm unchanged from the step
 #     after the fire step (the paper's comparison: AGN and the unchanged run from the same switch step).
+#   The matched cut (Algorithm 4, the paper's reference), in another copy, once the AGN run in AGN_OUT has finished:
+#     ... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo STAGE=matched bash examples/agn/run_agn.sh
+#     the base algorithm from the step after the fire step, its learning rate at step t multiplied by sqrt(b_t), b_t the
+#     ratio S^AGN / S^base that the AGN run logged at step t (examples/agn/matched_cut.py builds the schedule from its log).
 #   PAPER_EMULATION=1 runs as the paper's runs did (examples/agn/README.md): S^base from the first G answers of every prompt,
 #   Dr. GRPO's base stage on the first 8 of 32 sampled answers, which can then also run as one run (STAGE=agn alone),
 #   PPO's whitening and DAPO's token divisor over all 32 answers, and PPO's row energies over the padded batch.
 #
 # Variables: MODEL (a Hugging Face model folder; a folder name starting with "Llama" selects the Llama settings of
 # grpo_v1_overrides.sh), TRAIN and VAL (verl parquet files), OUT (the run's folder: checkpoints, the detector's state, the
-# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn or plain), PAPER_EMULATION (1: as the paper's runs;
-# default 0), SEED (default
+# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain or matched), AGN_OUT (STAGE=matched: the OUT
+# of the AGN run that continued the same base stage), PAPER_EMULATION (1: as the paper's runs; default 0), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
 # this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2). OUT must not contain spaces, commas or braces
@@ -46,7 +50,12 @@ case "$ALGO:$PAPER" in
   drgrpo:0|ppo:*|dapo:*) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
 esac
-case "$STAGE" in base|agn|plain) ;; *) echo "STAGE must be base, agn or plain"; exit 1 ;; esac
+case "$STAGE" in base|agn|plain|matched) ;; *) echo "STAGE must be base, agn, plain or matched"; exit 1 ;; esac
+if [ "$STAGE" = matched ]; then
+  : "${AGN_OUT:?STAGE=matched needs AGN_OUT, the folder of the AGN run that continued the same base stage}"
+  [ -d "$AGN_OUT" ] || { echo "ERROR: no folder $AGN_OUT"; exit 1; }
+  AGN_OUT=$(realpath "$AGN_OUT")
+fi
 for f in "$MODEL/config.json" "$TRAIN" "$VAL"; do [ -e "$f" ] || { echo "ERROR: no $f"; exit 1; }; done
 MODEL=$(realpath "$MODEL"); TRAIN=$(realpath "$TRAIN"); VAL=$(realpath "$VAL"); OUT=$(realpath -m "$OUT")
 case "$OUT" in *" "*|*,*|*"{"*|*"}"*) echo "ERROR: OUT must not contain spaces, commas or braces: $OUT"; exit 1 ;; esac
@@ -55,7 +64,8 @@ mkdir -p "$CK" "$OUT/val"
 cd "$(dirname "$(realpath "$0")")/../.."           # the repository root: the checker's path is relative to it
 
 # the stage this folder is at. A folder holds one run: a base stage that stopped at its fire step continues with AGN
-# (STAGE=agn) or unchanged (STAGE=plain, written "base+plain"); PPO's and DAPO's AGN stage needs their base stage first
+# (STAGE=agn), unchanged (STAGE=plain, written "base+plain") or as the matched cut (STAGE=matched, written "base+matched");
+# PPO's and DAPO's AGN stage needs their base stage first
 MARK=$OUT/stage
 AFTER_BASE=0
 if [ -f "$MARK" ]; then
@@ -64,26 +74,40 @@ if [ -f "$MARK" ]; then
     "$ALGO:$STAGE:$ALGO:$STAGE") ;;                                  # the same line again: continue from the last save
     "$ALGO:base:$ALGO:agn") AFTER_BASE=1 ;;                          # AGN after the base stage
     "$ALGO:base:$ALGO:plain"|"$ALGO:base+plain:$ALGO:plain") AFTER_BASE=1 ;;   # unchanged after the base stage
+    "$ALGO:base:$ALGO:matched"|"$ALGO:base+matched:$ALGO:matched") AFTER_BASE=1 ;;   # the matched cut after the base stage
     *) echo "ERROR: $OUT holds a run of '$prev'; it cannot continue as '$ALGO:$STAGE'"; exit 1 ;;
   esac
-elif [ "$STAGE" = agn ] && { [ "$ALGO" != drgrpo ] || [ "$PAPER" != 1 ]; }; then
+elif [ "$STAGE" = matched ] || { [ "$STAGE" = agn ] && { [ "$ALGO" != drgrpo ] || [ "$PAPER" != 1 ]; }; }; then
   echo "ERROR: $OUT has no base stage; run STAGE=base first"; exit 1
 fi
-fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "$CK/ag_trigger.json" 2>/dev/null || true; }
+fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "${1:-$CK}/ag_trigger.json" 2>/dev/null || true; }
 if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
   T=$(fired_step); latest=$(cat "$CK/latest_checkpointed_iteration.txt" 2>/dev/null || echo "")
   [ -n "$T" ] || { echo "ERROR: the detector of $OUT has not fired (latest save: ${latest:-none}); the base stage must stop at its fire step"; exit 1; }
   [ "$latest" = "$T" ] || { echo "ERROR: the base stage fired at step $T but its latest save is step ${latest:-none}; run STAGE=base again to finish it"; exit 1; }
   set -- $(cat "$CK/lr_mult.txt" 2>/dev/null)
   [ "${1:-}" = "$T" ] && [ "${5:-}" = ema ] || { echo "ERROR: $CK/lr_mult.txt does not hold the EMAs of step $T"; exit 1; }
-  echo "=== $OUT: the base stage stopped at its fire step $T; $([ "$STAGE" = agn ] && echo AGN || echo "the base algorithm, unchanged,") runs from step $((T + 1)) to $STEPS"
+  case "$STAGE" in agn) WHAT=AGN ;; plain) WHAT="the base algorithm, unchanged," ;; *) WHAT="the matched cut" ;; esac
+  echo "=== $OUT: the base stage stopped at its fire step $T; $WHAT runs from step $((T + 1)) to $STEPS"
 fi
-if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" = plain ]; then echo "$ALGO:base+plain" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
+if [ "$STAGE" = matched ]; then
+  # the matched cut's schedule, sqrt(b_t) for t = T + 1 to STEPS, from the log of the AGN run that continued this base stage.
+  # Both logs hold the base stage's line of step T, which records the run's own timings: equal lines, the same base stage
+  T=$(fired_step); TA=$(fired_step "$AGN_OUT/ckpt")
+  [ "$(cat "$AGN_OUT/stage" 2>/dev/null)" = "$ALGO:agn" ] || { echo "ERROR: $AGN_OUT holds no AGN run of $ALGO (its stage file)"; exit 1; }
+  [ -n "$T" ] && [ "$TA" = "$T" ] || { echo "ERROR: the base stage of $OUT fired at step ${T:-none}, the AGN run in $AGN_OUT at step ${TA:-none}"; exit 1; }
+  line_T() { grep -E "(^| )step:$T " "$1/train.log" 2>/dev/null | tail -1 || true; }
+  [ -n "$(line_T "$OUT")" ] && [ "$(line_T "$OUT")" = "$(line_T "$AGN_OUT")" ] || {
+    echo "ERROR: the logs of $OUT and $AGN_OUT differ at the fire step $T: AGN_OUT must be the AGN run that continued this folder's base stage"; exit 1; }
+  python3 examples/agn/matched_cut.py build --agn-log "$AGN_OUT/train.log" --first $((T + 1)) --last "$STEPS" \
+    --out "$CK/lr_schedule.txt" || { echo "ERROR: no schedule for the matched cut (has the AGN run in $AGN_OUT reached step $STEPS?)"; exit 1; }
+fi
+if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
 
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G$PAPER_OPT"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
-      GRPO_AG_LR_MULT_BETA2
+      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
 N=$G
 OPT=()
@@ -101,6 +125,8 @@ if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
     agn:*)       N=$N_AGN
                  export GRPO_ADAPTIVE_G=$AGN_SPEC ;;
     plain:*)     export GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT ;;   # after the base stage: factor 1, the EMAs kept going
+    # the matched cut: as plain, with the schedule's factor in place of 1 from the step after the fire step
+    matched:*)   export GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
   esac
 fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
@@ -192,3 +218,7 @@ case "$STAGE" in
         fi ;;
   *) [ "$latest" -ge "$STEPS" ] || { echo "ERROR: $RUN stopped at step $latest of $STEPS; run the same line again to continue"; exit 1; } ;;
 esac
+if [ "$STAGE" = matched ]; then
+  # the factor the trainer applied at every step of the schedule (continual/trigger_lr_mult) against the schedule
+  python3 examples/agn/matched_cut.py check --schedule "$CK/lr_schedule.txt" --log "$OUT/train.log" || exit 1
+fi

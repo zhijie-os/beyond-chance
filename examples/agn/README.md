@@ -2,21 +2,24 @@
 
 This repository is [verl](https://github.com/volcengine/verl) at commit
 [`0ed63af`](https://github.com/volcengine/verl/commit/0ed63af8a1e1a36e9cccbb47323c2e4d15cda7f6) with AGN added on top: Algorithms 1
-to 3 of *Beyond Chance: Measuring and Reducing Within-Task Forgetting in RLVR*, AGN on Dr. GRPO, on PPO and on DAPO.
+to 3 of *Beyond Chance: Measuring and Reducing Within-Task Forgetting in RLVR*, AGN on Dr. GRPO, on PPO and on DAPO. It
+also runs the matched cut (Algorithm 4), the learning-rate cut the paper compares AGN with (see [The matched cut](#the-matched-cut)).
 Everything else is verl as it was at `0ed63af`.
 
 ## What is added
 
 | File | What it holds |
 |---|---|
-| `verl/trainer/ppo/agn.py` | The method: the plateau detector, the answer reallocation and the two sums of the second-moment correction (numpy only) |
+| `verl/trainer/ppo/agn.py` | The method: the plateau detector, the answer reallocation and the two sums of the second-moment correction (numpy only). Also the reader of the matched cut's schedule |
 | `verl/trainer/ppo/refnorm_adamw.py` | `LrMultAdamW`: AdamW with the correction's factor applied to each step |
-| `verl/trainer/ppo/v1/trainer_base.py` | Changed: runs AGN on every update (`PPOTrainer._agn`), trains PPO's critic on AGN's answers, and can stop at the detector's fire step |
+| `verl/trainer/ppo/v1/trainer_base.py` | Changed: runs AGN on every update (`PPOTrainer._agn`), trains PPO's critic on AGN's answers, and can stop at the detector's fire step. In the matched cut it applies the schedule's factor |
 | `verl/trainer/ppo/v1/agent_loop_tq.py` | Changed: optional stop strings for training answers (used for Llama models) |
 | `examples/agn/grpo_v1_overrides.sh` | Dr. GRPO's settings and the answer checker, the same for every run |
 | `examples/agn/score.py` | The answer checker, which gives the reward |
 | `examples/agn/run_agn.sh` | The launcher, with the settings of the paper's runs |
+| `examples/agn/matched_cut.py` | The matched cut's schedule: builds it from the AGN run's log, and checks the factors the run applied |
 | `tests/trainer/ppo/test_agn_on_cpu.py` | Tests of `agn.py` |
+| `tests/trainer/ppo/test_matched_cut_on_cpu.py` | Tests of the matched cut's schedule (`agn.py` and `matched_cut.py`) |
 | `README.md` | Changed: a note at the top that points here |
 
 Nothing changes unless AGN's environment variables are set (the launcher sets them).
@@ -130,18 +133,54 @@ answers of at most 2,048 tokens and no KL term. Validation samples 32 answers pe
 that stops early continues from its last checkpoint when the same line is run again.
 
 **A quick test.** `STEPS=5 TRIGGER_FORCE=2 TEST_FREQ=0` makes the detector fire at step 2 whatever the entropy, so the base
-stage stops at step 2 and the AGN stage runs steps 3 to 5. Use a new `OUT` for it.
+stage stops at step 2 and the AGN stage runs steps 3 to 5. Use a new `OUT` for it. The matched cut can be tested the same
+way, on a copy made after the base stage.
 
 **What to look for in the log.** Lines starting with `[agn]` report the detector (`GRPO_AG_TRIGGER fired at step ...`), the
 first AGN update (decided and undecided prompts, G_q, answers used) and the factor. Metrics are logged under `continual/`:
 `ag_trigger_step`, `ag_decided`, `ag_live`, `ag_g_live_mean`, `ag_budget_used`, `ag_lr_mult` (the factor),
 `ag_noise_var_ratio` (S^AGN / S^base of the update) and, under PPO, `ag_critic_rows`.
 
+## The matched cut
+
+The paper compares AGN with the matched cut (Section 5.3 and Algorithm 4). The matched cut is the base algorithm with a
+smaller learning rate after the switch. At update t > τ its learning rate is η sqrt(b_t). Here b_t = S^AGN / S^base is the
+ratio that the AGN run of the same seed logged at update t (`ag_noise_var_ratio`). A learning rate of η sqrt(b_t) multiplies
+the noise variance of the update by b_t, so at every update the matched cut has the noise variance of AGN's update. Unlike
+AGN, it also multiplies the expected update by sqrt(b_t).
+
+The matched cut is idealized because it requires AGN's run to finish first. In this work it serves as a reference. It could
+be used as a method only if b_t were known in advance. The paper ran it under Dr. GRPO only. The launcher also accepts
+`ALGO=ppo` and `ALGO=dapo`.
+
+**Running it.** The matched cut starts from the checkpoint at τ that AGN starts from. Copy the folder right after the base
+stage, before AGN runs in it, so that the copy holds the base stage as it stopped at τ. Run AGN to the end. Then continue
+the copy with `STAGE=matched` and `AGN_OUT` set to AGN's folder:
+
+```bash
+MODEL=... TRAIN=... VAL=... OUT=runs/drgrpo_s0 ALGO=drgrpo SEED=0 STAGE=base bash examples/agn/run_agn.sh   # stops at τ
+cp -r runs/drgrpo_s0 runs/drgrpo_plain_s0           # for the unchanged run (STAGE=plain)
+cp -r runs/drgrpo_s0 runs/drgrpo_matched_s0         # for the matched cut
+MODEL=... TRAIN=... VAL=... OUT=runs/drgrpo_s0 ALGO=drgrpo SEED=0 STAGE=agn bash examples/agn/run_agn.sh    # τ + 1 to 300
+MODEL=... TRAIN=... VAL=... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo SEED=0 STAGE=matched \
+  bash examples/agn/run_agn.sh                                                         # τ + 1 to 300, after AGN has finished
+```
+
+Before the matched cut starts, the launcher checks that `AGN_OUT` holds the AGN run that continued the same base stage: the
+same fire step, and the same logged line for step τ. It then writes the schedule `ckpt/lr_schedule.txt`, one line
+`<step> <factor>` for each step from τ + 1 to `STEPS`, with the factor sqrt(b_t) from AGN's log
+(`examples/agn/matched_cut.py build`). It stops if a step is missing from AGN's log. The trainer applies the factor of each
+step through `LrMultAdamW`, as it applies AGN's correction, and logs it as `trigger_lr_mult`. A step that the schedule does
+not hold stops the run. After the run the launcher compares the logged factors with the schedule (`matched_cut.py check`).
+In the log, the line `[agn] GRPO_MATCHED_CUT_SCHEDULE=...` reports the schedule and the first factor. Add
+`PAPER_EMULATION=1` to every line to run as the paper's runs did.
+
 ## Notes
 
 - The detector has no further conditions. The paper's runs also required t ≥ 40 and a fall of the entropy of at least
   0.2 h_0 before it could fire. Without them it fires at the same step in every run, so this code leaves them out.
 - `tests/trainer/ppo/test_agn_on_cpu.py` tests `agn.py` (pytest, or `python tests/trainer/ppo/test_agn_on_cpu.py`).
+  `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way.
 
 ## Citation
 

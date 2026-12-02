@@ -1837,18 +1837,27 @@ class PPOTrainer(ABC):
     #                                    paper's runs) Dr. GRPO may instead run the warm rule before it: the base algorithm
     #                                    on the first G of the n answers, the detector then reading all n.
     #   GRPO_AG_LR_MULT_BETA2=<b>        optional: the EMAs' weight (default: the actor's AdamW beta_2)
+    #   GRPO_MATCHED_CUT_SCHEDULE=<path> the matched cut (Algorithm 4), with GRPO_AG_LR_MULT_FEED and without AGN: from the step
+    #                                    after the fire step, the factor of each step is the file's sqrt(b_t) in place of 1
+    #                                    ("<step> <factor>" per line, built by examples/agn/matched_cut.py from the AGN run's log)
     # Metrics are logged under continual/ (the names of the paper's runs).
     def _agn(self, data: DataProto, batch: KVBatchMeta, metrics: dict) -> None:
         trig_spec = os.environ.get("GRPO_AG_TRIGGER", "").strip()
         ag_spec = os.environ.get("GRPO_ADAPTIVE_G", "").strip()
         feed = os.environ.get("GRPO_AG_LR_MULT_FEED", "").strip()
-        if not (trig_spec or ag_spec or feed):
+        cut_file = os.environ.get("GRPO_MATCHED_CUT_SCHEDULE", "").strip()
+        if not (trig_spec or ag_spec or feed or cut_file):
             return
-        from verl.trainer.ppo.agn import (EntropyTrigger, agn_update, feed_energy, noise_ema, parse_feed, parse_spec,
-                                          parse_trigger, screen_rows, screen_whiten_stats, token_divisor_scale)
+        from verl.trainer.ppo.agn import (EntropyTrigger, agn_update, feed_energy, matched_cut_factor, noise_ema, parse_feed,
+                                          parse_spec, parse_trigger, read_lr_schedule, screen_rows, screen_whiten_stats,
+                                          token_divisor_scale)
 
         if not trig_spec:
-            raise ValueError("AGN: GRPO_ADAPTIVE_G and GRPO_AG_LR_MULT_FEED need the plateau detector (GRPO_AG_TRIGGER)")
+            raise ValueError("AGN: GRPO_ADAPTIVE_G, GRPO_AG_LR_MULT_FEED and GRPO_MATCHED_CUT_SCHEDULE need the plateau detector "
+                             "(GRPO_AG_TRIGGER)")
+        if cut_file and (ag_spec or not feed):
+            raise ValueError("AGN: the matched cut (GRPO_MATCHED_CUT_SCHEDULE) is the base algorithm after a base stage. It needs "
+                             "GRPO_AG_LR_MULT_FEED and no GRPO_ADAPTIVE_G (examples/agn/run_agn.sh STAGE=matched sets them)")
         if ag_spec and feed:
             raise ValueError("AGN: GRPO_AG_LR_MULT_FEED is for runs without AGN (the base stage, the unchanged run); "
                              "leave it unset with GRPO_ADAPTIVE_G")
@@ -1943,8 +1952,9 @@ class PPOTrainer(ABC):
                   f"training stops (AGN switches on at step {step + 1})", flush=True)
         on = trig.fired and step > trig.fired_step       # AGN from the step after the fire step
 
-        # 2. without AGN (PPO's and DAPO's base stage, the unchanged run after a base stage): the update's own sum, in the units
-        # of AGN's update, fed to both EMAs (the factor stays 1)
+        # 2. without AGN (PPO's and DAPO's base stage, the unchanged run after a base stage, the matched cut): the update's own
+        # sum, in the units of AGN's update, fed to both EMAs. The factor stays 1. In the matched cut (GRPO_MATCHED_CUT_SCHEDULE)
+        # it is, from the step after the fire step, the schedule's factor of the step: sqrt(b_t) of the AGN run
         if feed:
             feed_scale, feed_paper = parse_feed(feed)
             adv_fd = adv_t.float()
@@ -1960,13 +1970,23 @@ class PPOTrainer(ABC):
             state = self._agn_ema_state(mult_file)
             state, _, _ = noise_ema(state, s_fd, s_fd, beta2)
             self._ag_lr_ema = state
-            self._agn_write_factor(mult_file, step, 1.0, state)
+            factor = 1.0
+            if cut_file:
+                if getattr(self, "_mc_schedule", None) is None:
+                    self._mc_schedule = read_lr_schedule(cut_file)
+                factor = matched_cut_factor(self._mc_schedule, step, trig.fired_step)
+            self._agn_write_factor(mult_file, step, factor, state)
             metrics["continual/feed_energy"] = s_fd
-            metrics["continual/trigger_lr_mult"] = 1.0
+            metrics["continual/trigger_lr_mult"] = factor
             if not getattr(self, "_feed_logged", False):
                 print(f"[agn] GRPO_AG_LR_MULT_FEED={feed}: step {step}: sum {s_fd:.4e} fed to both EMAs (beta2 {beta2}); "
-                      f"factor 1", flush=True)
+                      f"factor {factor:g}", flush=True)
                 self._feed_logged = True
+            if cut_file and on and not getattr(self, "_mc_logged", False):
+                sched = self._mc_schedule
+                print(f"[agn] GRPO_MATCHED_CUT_SCHEDULE={cut_file}: {len(sched)} steps ({min(sched)}-{max(sched)}); learning "
+                      f"rate x {factor:.6f} at step {step}, then the schedule's factor of each step", flush=True)
+                self._mc_logged = True
             return
         if not ag_spec:
             return
