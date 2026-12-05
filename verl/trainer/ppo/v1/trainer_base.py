@@ -1,6 +1,7 @@
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
 # Modified in 2026 by the AGN authors: AGN (PPOTrainer._agn and the methods next to it, the stop at the plateau detector's
-# fire step in fit, and the critic's rows in _update_critic). See verl/trainer/ppo/agn.py and examples/agn/README.md.
+# fire step in fit, the critic's rows in _update_critic, and the two-round sampler in _add_batch_to_generate and _step_once).
+# See verl/trainer/ppo/agn.py and examples/agn/README.md.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -582,11 +583,16 @@ class PPOTrainer(ABC):
         # 1. sample batch from replay buffer
         with marked_timer("gen", timing_raw, color="red"):
             self.on_sample_begin()
-            batch, off_policy_metrics = self.replay_buffer.sample(
-                global_steps=self.global_steps,
-                partition_id="train",
-                batch_size=sample_batch_size,
-            )
+            if getattr(self, "_agn_round1", None) is not None:
+                # AGN with the two-round sampler: the second round is drawn here, from the same weights, before the
+                # replicas sleep
+                batch, off_policy_metrics = self._agn_two_round_sample(sample_batch_size)
+            else:
+                batch, off_policy_metrics = self.replay_buffer.sample(
+                    global_steps=self.global_steps,
+                    partition_id="train",
+                    batch_size=sample_batch_size,
+                )
             metrics.update(off_policy_metrics)
             batch.extra_info["temperature"] = self.config.actor_rollout_ref.rollout.temperature
             self.on_sample_end()
@@ -1538,6 +1544,8 @@ class PPOTrainer(ABC):
     def _add_batch_to_generate(self):
         """Add one training batch to the AgentLoopManager."""
         batch = self._next_train_batch()
+        # AGN with the two-round sampler, from the step after the switch: the first round, `screen` answers per prompt
+        batch = self._agn_first_round(batch)
         self._submit_batch_to_rollout(batch)
 
     def prepare_step(self) -> dict:
@@ -1831,8 +1839,11 @@ class PPOTrainer(ABC):
     #   GRPO_AG_LR_MULT_FILE=<path>      the second-moment correction's factor and EMAs, read by refnorm_adamw.LrMultAdamW
     #   GRPO_AG_LR_MULT_FEED=<n / G>     without AGN (the base stage, the unchanged run after a base stage): the update's
     #                                    own sum is fed to both EMAs (factor 1), in the units of AGN's update (n answers
-    #                                    sampled per prompt there, G here), so that AGN can continue them
+    #                                    sampled per prompt there, G here), so that AGN can continue them. "1,two_round=1":
+    #                                    in the units of the two-round sampler (DAPO's base sum P (G - 1): Algorithm 3, line 19)
     #   GRPO_ADAPTIVE_G="screen=4,budget=512,ref_g=8"   AGN from the step after the fire step (DAPO adds ",std=1,ref_ds=1").
+    #                                    ",two_round=1": the two-round sampler, Algorithms 1 to 3 as stated (rollout.n = G);
+    #                                    without it, the emulation on n sampled answers per prompt (agn.py's docstring).
     #                                    Every algorithm reaches the switch through its base stage. With ",paper=1" (the
     #                                    paper's runs) Dr. GRPO may instead run the warm rule before it: the base algorithm
     #                                    on the first G of the n answers, the detector then reading all n.
@@ -1848,9 +1859,8 @@ class PPOTrainer(ABC):
         cut_file = os.environ.get("GRPO_MATCHED_CUT_SCHEDULE", "").strip()
         if not (trig_spec or ag_spec or feed or cut_file):
             return
-        from verl.trainer.ppo.agn import (EntropyTrigger, agn_update, feed_energy, matched_cut_factor, noise_ema, parse_feed,
-                                          parse_spec, parse_trigger, read_lr_schedule, screen_rows, screen_whiten_stats,
-                                          token_divisor_scale)
+        from verl.trainer.ppo.agn import (agn_update, feed_energy, matched_cut_factor, noise_ema, parse_feed_opts, parse_spec,
+                                          read_lr_schedule, screen_rows, screen_whiten_stats, token_divisor_scale)
 
         if not trig_spec:
             raise ValueError("AGN: GRPO_ADAPTIVE_G, GRPO_AG_LR_MULT_FEED and GRPO_MATCHED_CUT_SCHEDULE need the plateau detector "
@@ -1879,25 +1889,8 @@ class PPOTrainer(ABC):
 
         # 1. the plateau detector, on this step's per-token entropy: the logged actor/entropy (computed with the old log
         # probabilities and aggregated as the loss is) rescaled to tokens, so that the answer length does not move it
-        trig_opts = parse_trigger(trig_spec)
         trig_file = os.environ.get("GRPO_AG_TRIGGER_FILE", "").strip()
-        trig = getattr(self, "_ag_trigger", None)
-        if trig is None:
-            trig = EntropyTrigger(trig_opts)
-            if self.global_steps > 1 and trig_file and os.path.exists(trig_file):
-                with open(trig_file) as f:
-                    trig = EntropyTrigger.from_text(f.read(), trig_opts)
-                print(f"[agn] GRPO_AG_TRIGGER: resumed at step {step}; state continued from the file's step {trig.last_step} "
-                      f"(fired at {trig.fired_step})", flush=True)
-                # a resume from a checkpoint older than the file: the firing is undone so that it happens again at its own
-                # step (the EMA state is kept; it cannot be rolled back)
-                if trig.fired_step is not None and trig.fired_step >= step:
-                    print(f"[agn] GRPO_AG_TRIGGER: the file's firing at step {trig.fired_step} is after the resumed step "
-                          f"{step - 1}: cleared, the detector decides again", flush=True)
-                    trig.fired_step = None
-                if trig.last_step is not None and trig.last_step > step - 1:
-                    trig.last_step = step - 1
-            self._ag_trigger = trig
+        trig = self._agn_trigger()
         rm_f = data.batch["response_mask"].float()
         n_tok = float(rm_f.sum().item())
         actor_cfg = self.config.actor_rollout_ref.actor
@@ -1905,11 +1898,12 @@ class PPOTrainer(ABC):
         h_tok, h_src = None, "metric"
         if "actor/entropy" in metrics and n_tok > 0:
             m_ent = float(metrics["actor/entropy"])
-            n_rows_all = int(rm_f.shape[0])
+            # the seq-mean modes of agg_loss divide by the rows that have a response token (verl's padding rows have none)
+            n_seq = float((rm_f.sum(dim=-1) > 0).sum().item())
             if agg_mode == "seq-mean-token-sum-norm":
-                h_tok = m_ent * float(getattr(actor_cfg, "loss_scale_factor", 1.0)) * n_rows_all / n_tok
+                h_tok = m_ent * float(getattr(actor_cfg, "loss_scale_factor", 1.0)) * n_seq / n_tok
             elif agg_mode == "seq-mean-token-sum":
-                h_tok = m_ent * n_rows_all / n_tok
+                h_tok = m_ent * n_seq / n_tok
             else:
                 h_tok = m_ent
         if h_tok is None and "old_log_probs" in data.batch and n_tok > 0:
@@ -1956,7 +1950,8 @@ class PPOTrainer(ABC):
         # sum, in the units of AGN's update, fed to both EMAs. The factor stays 1. In the matched cut (GRPO_MATCHED_CUT_SCHEDULE)
         # it is, from the step after the fire step, the schedule's factor of the step: sqrt(b_t) of the AGN run
         if feed:
-            feed_scale, feed_paper = parse_feed(feed)
+            feed_opts = parse_feed_opts(feed)
+            feed_scale, feed_paper = feed_opts["scale"], feed_opts["paper"]
             adv_fd = adv_t.float()
             rm_fd = data.batch["response_mask"].float()
             if mode == "ppo":
@@ -1967,15 +1962,20 @@ class PPOTrainer(ABC):
                 e_fd = (adv_fd ** 2 * rm_fd).sum(dim=-1) / rm_fd.sum(dim=-1).clamp(min=1.0)   # the row's (constant) advantage, squared
             e_fd = e_fd.cpu().numpy()
             s_fd = feed_energy(e_fd[npm], feed_scale)
-            state = self._agn_ema_state(mult_file)
-            state, _, _ = noise_ema(state, s_fd, s_fd, beta2)
+            s_fd_base = s_fd
+            if feed_opts["two_round"] and mode == "grpo" and bool(self.config.algorithm.get("norm_adv_by_std_in_grpo", True)):
+                # DAPO, as Algorithm 3 states (line 19): S^base = P (G - 1) at every update, the sum of the P mixed groups of G
+                # answers it trains on; S^AGN is the update's own sum (line 18). The factor stays 1 up to the switch
+                s_fd_base = float(self.config.data.train_batch_size) * (int(self.config.actor_rollout_ref.rollout.n) - 1)
+            state = self._agn_ema_state(mult_file, units=feed_scale)
+            state, _, _ = noise_ema(state, s_fd, s_fd_base, beta2)
             self._ag_lr_ema = state
             factor = 1.0
             if cut_file:
                 if getattr(self, "_mc_schedule", None) is None:
                     self._mc_schedule = read_lr_schedule(cut_file)
                 factor = matched_cut_factor(self._mc_schedule, step, trig.fired_step)
-            self._agn_write_factor(mult_file, step, factor, state)
+            self._agn_write_factor(mult_file, step, factor, state, units=feed_scale)
             metrics["continual/feed_energy"] = s_fd
             metrics["continual/trigger_lr_mult"] = factor
             if not getattr(self, "_feed_logged", False):
@@ -2005,6 +2005,9 @@ class PPOTrainer(ABC):
                 f"STAGE=base): the base algorithm with its own G answers per prompt, so that the detector reads the entropy "
                 f"of the answers the update trains on. It stops at the fire step and AGN resumes from its checkpoint. (The "
                 f"warm rule on the first G of n answers is the paper's emulation, paper=1.)")
+        if opts["two_round"]:
+            self._agn_two_round(data, batch, metrics, opts, mode, step, beta2, mult_file, npm, agg_mode)
+            return
         score = data.batch["token_level_scores"].sum(dim=-1).float().cpu().numpy()
         uids = data.non_tensor_batch["uid"]
         paper = bool(opts["paper"])
@@ -2051,10 +2054,11 @@ class PPOTrainer(ABC):
             adv_t.copy_(new_t)
             if ret_t is not None and not same:
                 ret_t.copy_(new_t.to(ret_t.dtype))
-        state = self._agn_ema_state(mult_file)
+        units = float(self.config.actor_rollout_ref.rollout.n) / opts["ref_g"]     # the emulation's sums carry (n / G)^2
+        state = self._agn_ema_state(mult_file, units=units)
         state, var_ema, factor = noise_ema(state, s_agn, s_base, beta2)
         self._ag_lr_ema = state
-        self._agn_write_factor(mult_file, step, factor, state)
+        self._agn_write_factor(mult_file, step, factor, state, units=units)
         var_step = s_agn / s_base if s_base > 0.0 else 1.0
         metrics["continual/ag_noise_var_ratio"] = var_step
         metrics["continual/ag_lr_mult_step"] = float(np.sqrt(var_step))
@@ -2094,26 +2098,282 @@ class PPOTrainer(ABC):
                 )
             setattr(self, flag, True)
 
-    def _agn_ema_state(self, mult_file):
-        """The two EMAs of the second-moment correction: this run's, or on the first update of a resumed run, the file's."""
+    def _agn_ema_state(self, mult_file, units=None):
+        """The two EMAs of the second-moment correction: this run's, or on the first update of a resumed run, the file's, in
+        this run's units (units: n / G of this run's sums, 1 with the two-round sampler; None: agn.EMULATION_UNITS)."""
         state = getattr(self, "_ag_lr_ema", None)
         if state is None and self.global_steps > 1:
-            from verl.trainer.ppo.agn import read_lr_mult_file
+            from verl.trainer.ppo.agn import EMULATION_UNITS, ema_units_factor, read_lr_mult_file, read_lr_mult_units
 
             got = read_lr_mult_file(mult_file)
             if got is not None and got[2] is not None:
                 state = (got[2], got[3])
                 print(f"[agn] GRPO_AG_LR_MULT_FILE: resumed at step {self.global_steps}; EMAs continued from the file's step "
                       f"{got[0]} (factor there {got[1]:.3f})", flush=True)
+                file_units = read_lr_mult_units(mult_file)
+                run_units = EMULATION_UNITS if units is None else float(units)
+                conv = ema_units_factor(file_units, run_units)
+                if conv != 1.0:
+                    state = (state[0] * conv, state[1] * conv)
+                    print(f"[agn] GRPO_AG_LR_MULT_FILE: the file's EMAs are in units {file_units:g} (n / G), this run's in "
+                          f"{run_units:g}: both multiplied by {conv:g}", flush=True)
         return state
 
     @staticmethod
-    def _agn_write_factor(mult_file, step, factor, state):
+    def _agn_write_factor(mult_file, step, factor, state, units=None):
+        """Writes "<step> <factor> <ema_agn> <ema_base> ema", followed by "units=<u>" when the sums are not in
+        agn.EMULATION_UNITS (the two-round sampler's are in units 1)."""
+        from verl.trainer.ppo.agn import EMULATION_UNITS
+
+        tail = "" if units is None or float(units) == EMULATION_UNITS else f" units={float(units):g}"
         os.makedirs(os.path.dirname(os.path.abspath(mult_file)), exist_ok=True)
         tmp = mult_file + ".tmp"
         with open(tmp, "w") as f:
-            f.write(f"{step} {factor:.6f} {state[0]:.6e} {state[1]:.6e} ema\n")
+            f.write(f"{step} {factor:.6f} {state[0]:.6e} {state[1]:.6e} ema{tail}\n")
         os.replace(tmp, mult_file)
+
+    def _agn_trigger(self):
+        """The plateau detector (agn.EntropyTrigger, GRPO_AG_TRIGGER), made at the first call. A resumed run continues its state
+        from GRPO_AG_TRIGGER_FILE."""
+        trig = getattr(self, "_ag_trigger", None)
+        if trig is not None:
+            return trig
+        from verl.trainer.ppo.agn import EntropyTrigger, parse_trigger
+
+        trig_spec = os.environ.get("GRPO_AG_TRIGGER", "").strip()
+        if not trig_spec:
+            raise ValueError("AGN: GRPO_ADAPTIVE_G, GRPO_AG_LR_MULT_FEED and GRPO_MATCHED_CUT_SCHEDULE need the plateau detector "
+                             "(GRPO_AG_TRIGGER)")
+        trig_opts = parse_trigger(trig_spec)
+        trig_file = os.environ.get("GRPO_AG_TRIGGER_FILE", "").strip()
+        step = int(self.global_steps)
+        trig = EntropyTrigger(trig_opts)
+        if self.global_steps > 1 and trig_file and os.path.exists(trig_file):
+            with open(trig_file) as f:
+                trig = EntropyTrigger.from_text(f.read(), trig_opts)
+            print(f"[agn] GRPO_AG_TRIGGER: resumed at step {step}; state continued from the file's step {trig.last_step} "
+                  f"(fired at {trig.fired_step})", flush=True)
+            # a resume from a checkpoint older than the file: the firing is undone so that it happens again at its own
+            # step (the EMA state is kept; it cannot be rolled back)
+            if trig.fired_step is not None and trig.fired_step >= step:
+                print(f"[agn] GRPO_AG_TRIGGER: the file's firing at step {trig.fired_step} is after the resumed step "
+                      f"{step - 1}: cleared, the detector decides again", flush=True)
+                trig.fired_step = None
+            if trig.last_step is not None and trig.last_step > step - 1:
+                trig.last_step = step - 1
+        self._ag_trigger = trig
+        return trig
+
+    # ---- AGN with the two-round sampler (GRPO_ADAPTIVE_G with two_round=1): Algorithms 1 to 3 as stated ----------------------
+    # From the step after the switch, every prompt of the update gets `screen` answers (the first round, submitted by
+    # _add_batch_to_generate through _agn_first_round). The screen judges each prompt (agn.two_round_plan), and each undecided
+    # prompt gets G_q - s more answers from the same weights (the second round, _agn_two_round_sample). The update's batch holds
+    # the answers of both rounds and nothing else; _agn_two_round makes AGN's update on it.
+
+    def _agn_two_round_opts(self):
+        """AGN's options (agn.parse_spec) when GRPO_ADAPTIVE_G asks for the two-round sampler, else None."""
+        ag_spec = os.environ.get("GRPO_ADAPTIVE_G", "").strip()
+        if not ag_spec:
+            return None
+        from verl.trainer.ppo.agn import parse_spec
+
+        opts = parse_spec(ag_spec)
+        return opts if opts["two_round"] else None
+
+    def _agn_two_round_check(self, opts) -> None:
+        """Raises unless this step can run AGN with the two-round sampler as Algorithms 1 to 3 state it."""
+        step = int(self.global_steps)
+        trig = self._agn_trigger()
+        if not (trig.fired and step > trig.fired_step):
+            raise RuntimeError(
+                f"AGN two_round=1: step {step} is before the switch (the detector "
+                f"{'fired at step ' + str(trig.fired_step) if trig.fired else 'has not fired'}). Run the base stage first "
+                f"(examples/agn/run_agn.sh STAGE=base); it stops at the fire step and AGN resumes from its checkpoint")
+        cfg = self.config
+        n_prompts, g = int(cfg.data.train_batch_size), int(opts["ref_g"])
+        actor = cfg.actor_rollout_ref.actor
+        agg_mode = str(getattr(actor, "loss_agg_mode", ""))
+        need = []
+        if self.trainer_mode != "sync" or self.parameter_sync_step != 1:
+            need.append(f"the sync trainer with one update per step (got trainer_mode {self.trainer_mode}, parameter_sync_step "
+                        f"{self.parameter_sync_step})")
+        if int(cfg.actor_rollout_ref.rollout.n) != g:
+            need.append(f"actor_rollout_ref.rollout.n = ref_g = {g}, the G of the losses' divisors (got "
+                        f"{cfg.actor_rollout_ref.rollout.n})")
+        if int(opts["budget"]) != n_prompts * g:
+            need.append(f"budget = data.train_batch_size x ref_g = {n_prompts * g} (got {opts['budget']})")
+        if int(actor.ppo_mini_batch_size) != n_prompts or int(actor.ppo_epochs) != 1:
+            need.append("one optimizer step per update (actor.ppo_mini_batch_size = data.train_batch_size, "
+                        "actor.ppo_epochs = 1)")
+        if self.use_critic and int(cfg.critic.ppo_mini_batch_size) != n_prompts:
+            need.append("one critic mini-batch per update (critic.ppo_mini_batch_size = data.train_batch_size)")
+        if opts["std"] and agg_mode != "token-mean":
+            need.append(f"DAPO's token-mean loss (got loss_agg_mode {agg_mode})")
+        if not opts["std"] and agg_mode not in ("seq-mean-token-sum-norm", "seq-mean-token-sum"):
+            need.append(f"a loss that divides by the answers, P G (loss_agg_mode seq-mean-token-sum-norm; got {agg_mode})")
+        if self.reward_loop_manager.reward_loop_worker_handles is None:
+            need.append("the rewards computed during generation (a rule-based reward, or a reward model with its own resource "
+                        "pool): the screen judges the first round by them")
+        if type(self.replay_buffer) is not ReplayBuffer or self.replay_buffer.filter_groups_metric is not None or (
+            self.replay_buffer.sync_refill_failed_groups
+        ):
+            need.append("the built-in sync replay buffer without group filtering or refills (algorithm.filter_groups.enable="
+                        "False, trainer.v1.sampler.sync_refill_failed_groups=False): AGN's screen replaces them")
+        if cfg.skip.rollout_tq.enable:
+            need.append("no rollout skip (skip.rollout_tq.enable=False)")
+        if self.config.trainer.critic_warmup > step:
+            need.append(f"the actor's update at every step (trainer.critic_warmup <= {step})")
+        if need:
+            raise ValueError("AGN two_round=1 needs " + "; ".join(need))
+
+    def _agn_first_round(self, batch: TensorDict) -> TensorDict:
+        """AGN with the two-round sampler, from the step after the switch: every prompt of the update gets `screen` answers
+        (sessions 0 .. s - 1), the first round. The prompts are kept for the second round (_agn_two_round_sample). At any other
+        step the batch is returned unchanged."""
+        self._agn_round1 = None
+        opts = self._agn_two_round_opts()
+        if opts is None:
+            return batch
+        self._agn_two_round_check(opts)
+        n = len(batch)
+        batch["__rollout_n__"] = torch.full((n,), int(opts["screen"]), dtype=torch.int64)
+        batch["__session_offset__"] = torch.zeros(n, dtype=torch.int64)
+        self._agn_round1 = (batch, opts)
+        return batch
+
+    def _agn_read_scores(self, batch: KVBatchMeta) -> list[float]:
+        """Per answer of the batch, its score: the sum of its rm_scores, written during generation (under DAPO the shaped
+        score)."""
+        data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=["rm_scores"])
+        return [float(v.sum().item()) for v in data["rm_scores"]]
+
+    def _agn_two_round_sample(self, sample_batch_size: int) -> tuple[KVBatchMeta, dict]:
+        """The two rounds of AGN's sampler (lines 7 to 10 of Algorithms 1 and 2, 8 to 11 of Algorithm 3). The first round,
+        submitted by _agn_first_round, is sampled; the screen judges each prompt by its first-round scores (agn.two_round_plan:
+        a prompt whose `screen` answers are all right or all wrong is decided); each undecided prompt q gets G_q - s more
+        answers (sessions s .. G_q - 1) from the same weights. Returns the step's batch, the answers of both rounds, and the
+        replay buffer's metrics. The plan is kept for the update (_agn_two_round)."""
+        from verl.trainer.ppo.agn import two_round_plan
+        from verl.trainer.ppo.v1.replay_buffer import _accumulate_eviction_metrics
+
+        prompts, opts = self._agn_round1
+        self._agn_round1 = None
+        self._agn_plan = None
+        step, s = int(self.global_steps), int(opts["screen"])
+        if len(prompts) != sample_batch_size:
+            raise RuntimeError(f"AGN two_round=1: {len(prompts)} prompts submitted, {sample_batch_size} to sample")
+        first, metrics = self.replay_buffer.sample(global_steps=step, partition_id="train", batch_size=sample_batch_size)
+        metrics = dict(metrics)
+        uids = [str(u) for u in list(prompts["uid"])]      # as _submit_batch_to_rollout keys the prompts
+        plan = two_round_plan(uids, first.keys, self._agn_read_scores(first), screen=s, ref_g=opts["ref_g"])
+        keys, tags = list(first.keys), list(first.tags)
+        undecided = plan["undecided"]
+        if undecided:
+            pos = {u: i for i, u in enumerate(uids)}
+            second = tu.index_select_tensor_dict(prompts, [pos[u] for u in undecided])
+            second["__rollout_n__"] = torch.tensor([plan["g"][u] - s for u in undecided], dtype=torch.int64)
+            second["__session_offset__"] = torch.full((len(undecided),), s, dtype=torch.int64)
+            self._submit_batch_to_rollout(second)
+            got, metrics2 = self.replay_buffer.sample(global_steps=step, partition_id="train", batch_size=len(undecided))
+            _accumulate_eviction_metrics(metrics, metrics2, 0)
+            seen = set(keys)
+            for key, tag in zip(got.keys, got.tags):
+                if key not in seen:          # the first round's answers of these prompts are in both samples
+                    keys.append(key)
+                    tags.append(tag)
+                    seen.add(key)
+        self._agn_plan = {"step": step, "plan": plan, "second_round": len(keys) - len(first.keys)}
+        if not getattr(self, "_ag_two_round_logged", False):
+            g_q = sorted({plan["g"][u] for u in undecided})
+            print(f"[agn] two-round sampler, step {step}: {len(uids)} prompts x {s} answers in the first round; "
+                  f"{len(plan['decided_right'])} all right, {len(plan['decided_wrong'])} all wrong, {len(undecided)} undecided "
+                  f"with G_q = {g_q}, {len(keys) - len(first.keys)} answers in the second round, {len(plan['failed'])} prompts "
+                  f"with a failed first round; {len(keys)} answers of the budget {opts['budget']}", flush=True)
+            self._ag_two_round_logged = True
+        return KVBatchMeta(partition_id=first.partition_id, keys=keys, tags=tags), metrics
+
+    def _agn_plan_now(self):
+        """The two-round sampler's plan of this step ({"step", "plan", "second_round"}), or None when this step's batch was not
+        drawn by it."""
+        got = getattr(self, "_agn_plan", None)
+        return got if got is not None and got["step"] == int(self.global_steps) else None
+
+    def _agn_two_round(self, data: DataProto, batch: KVBatchMeta, metrics: dict, opts: dict, mode: str, step: int, beta2: float,
+                       mult_file: str, npm: np.ndarray, agg_mode: str) -> None:
+        """AGN's update with the two-round sampler (Algorithms 1 to 3 from the advantages to the step), on a batch that holds
+        exactly the answers the two rounds drew for this step (agn.two_round_update checks it): the advantages of the
+        undecided prompts (Dr. GRPO, DAPO) or PPO's multipliers, DAPO's token divisor, and the two sums of the second-moment
+        correction, in the algorithms' units (the factor file says "units=1")."""
+        from verl.trainer.ppo.agn import (noise_ema, screen_whiten_stats, two_round_rows, two_round_screen_rows,
+                                          two_round_token_scale, two_round_update)
+
+        got = self._agn_plan_now()
+        if got is None:
+            raise RuntimeError(f"AGN two_round=1: the batch of step {step} was not drawn by the two-round sampler "
+                               f"(PPOTrainer._agn_two_round_sample)")
+        plan = got["plan"]
+        adv_t = data.batch["advantages"]
+        if not (len(npm) == len(batch.keys) == adv_t.shape[0]):
+            raise RuntimeError(f"AGN two_round=1: {len(batch.keys)} keys, {len(npm)} tags and {adv_t.shape[0]} rows")
+        uids, sessions = two_round_rows(batch.keys, npm)
+        score = data.batch["token_level_scores"].sum(dim=-1).float().cpu().numpy()
+        rm_t = data.batch["response_mask"].float()
+        scr = two_round_screen_rows(uids, sessions, npm, plan)
+        row_energy = None
+        if mode == "ppo":
+            # line 12 of Algorithm 2: PPO's advantages whitened with the mean and the variance of the screens' tokens (verl
+            # whitened them over this batch, whose mix of prompts is not the base algorithm's)
+            raw = data.batch["returns"].float() - data.batch["values"].float()
+            mean_s, var_s = screen_whiten_stats(raw.cpu().numpy(), rm_t.cpu().numpy(), scr)
+            adv_t.copy_(((raw - mean_s) * float(1.0 / np.sqrt(var_s + 1e-8))).to(adv_t.dtype))
+            row_energy = (adv_t.float() ** 2 * rm_t).sum(dim=-1).cpu().numpy()
+            metrics["continual/ag_whiten_mean"] = mean_s
+            metrics["continual/ag_whiten_std"] = float(np.sqrt(var_s))
+        adv_new, info, s_agn, s_base = two_round_update(uids, sessions, score, npm, plan, mode, std=bool(opts["std"]),
+                                                        row_energy=row_energy)
+        if opts["std"]:
+            # DAPO: the token-mean loss divides by the batch's response tokens; Algorithm 3 divides by N_tok, G / s times the
+            # screens' tokens. The sums of the correction are those of the advantages
+            tok = two_round_token_scale(rm_t.sum(dim=-1).cpu().numpy(), npm, scr, opts["screen"], opts["ref_g"])
+            adv_new = adv_new * tok
+            metrics["continual/ag_token_divisor_scale"] = tok
+        if mode == "ppo":
+            # multipliers on PPO's whitened per-token advantages; the returns stay the critic's targets
+            adv_t.mul_(torch.as_tensor(adv_new, dtype=adv_t.dtype, device=adv_t.device).unsqueeze(-1))
+        else:
+            ret_t = data.batch["returns"] if "returns" in data.batch.keys() else None
+            same = ret_t is not None and ret_t.data_ptr() == adv_t.data_ptr()
+            new_t = torch.as_tensor(adv_new, dtype=adv_t.dtype, device=adv_t.device).unsqueeze(-1) * rm_t.to(adv_t.dtype)
+            adv_t.copy_(new_t)
+            if ret_t is not None and not same:
+                ret_t.copy_(new_t.to(ret_t.dtype))
+        state = self._agn_ema_state(mult_file, units=1.0)
+        state, var_ema, factor = noise_ema(state, s_agn, s_base, beta2)
+        self._ag_lr_ema = state
+        self._agn_write_factor(mult_file, step, factor, state, units=1.0)
+        var_step = s_agn / s_base if s_base > 0.0 else 1.0
+        metrics["continual/ag_noise_var_ratio"] = var_step
+        metrics["continual/ag_lr_mult_step"] = float(np.sqrt(var_step))
+        metrics["continual/ag_noise_var_ratio_ema"] = var_ema
+        metrics["continual/ag_lr_mult"] = factor
+        metrics["continual/ag_on"] = 1
+        for name in ("groups", "decided", "decided_right", "decided_wrong", "live", "failed", "short", "budget_used",
+                     "rows_kept", "answers"):
+            metrics[f"continual/ag_{name}"] = info[name]
+        metrics["continual/ag_g_live_mean"] = float(np.mean(info["g_live"])) if info["g_live"] else 0.0
+        metrics["continual/ag_second_round"] = got["second_round"]
+        if not getattr(self, "_ag_logged_on", False):
+            what = "PPO: multipliers on the per-token advantages, decided prompts dropped" if mode == "ppo" else (
+                "advantages rewritten")
+            print(
+                f"[agn] GRPO_ADAPTIVE_G={os.environ.get('GRPO_ADAPTIVE_G', '').strip()} (two-round sampler; {what}): "
+                f"step {step}, {info['groups']} prompts: {info['decided']} decided ({info['decided_right']} all right at "
+                f"{opts['screen']}, {info['decided_wrong']} all wrong), {info['live']} undecided with G_q = "
+                f"{sorted(set(info['g_live']))}, {info['answers']} answers drawn of {opts['budget']}, {info['rows_kept']} "
+                f"carry a gradient; S^AGN / S^base {var_step:.3f}, factor {factor:.3f}",
+                flush=True,
+            )
+            self._ag_logged_on = True
 
     def _agn_critic_on(self) -> bool:
         """AGN on PPO: the critic trains on the answers AGN draws (see _agn_critic_batch)."""
@@ -2172,13 +2432,20 @@ class PPOTrainer(ABC):
         ppo_mini_batch_size = self.config.critic.ppo_mini_batch_size
         ppo_mini_batch_size = ppo_mini_batch_size * self.config.actor_rollout_ref.rollout.n
         critic_batch = batch
-        if self._agn_critic_on():
+        n_answers = None
+        if self._agn_critic_on() and self._agn_plan_now() is not None:
+            # AGN on PPO with the two-round sampler (Algorithm 2): the critic trains on the whole batch, the answers the two
+            # rounds drew, in one mini-batch, and its loss divides by their number (verl's padding rows carry no loss)
+            ppo_mini_batch_size = len(batch.keys)
+            n_answers = sum(not tag.get("is_padding", False) for tag in batch.tags)
+            metrics["continual/ag_critic_rows"] = n_answers
+        elif self._agn_critic_on():
             # AGN on PPO: the critic trains on the generated rows only, in as many mini-batches as PPO's critic takes
             n_mini = max(1, int(self.config.data.train_batch_size) // int(self.config.critic.ppo_mini_batch_size))
             critic_batch = self._agn_critic_batch(batch, n_mini, metrics)
             ppo_mini_batch_size = len(critic_batch.keys) // n_mini
         extra_info = {
-            "global_batch_size": ppo_mini_batch_size,
+            "global_batch_size": ppo_mini_batch_size if n_answers is None else n_answers,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.critic.ppo_epochs,
             "seed": self.config.critic.data_loader_seed,

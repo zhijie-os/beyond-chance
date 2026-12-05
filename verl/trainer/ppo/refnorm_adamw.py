@@ -32,16 +32,23 @@ file that still holds the step already applied, means factor 1; this is printed 
 learning rate is restored after each step, so warm-up and decay schedules are unchanged. The decoupled weight decay is scaled
 with the step (lr x wd). Everything else is torch.optim.AdamW: the same state and the same FSDP and offload behaviour (the
 counters here are not part of state_dict and need not be).
+
+second_moment=True (AGN with the two-round sampler; line 22 of Algorithm 1, 23 of Algorithms 2 and 3): AdamW's step with
+the second moment v_t E^base / E^AGN in place of v_t, f = sqrt(E^AGN / E^base) the file's factor. AdamW's update is
+lr m / (sqrt(v) + eps) + lr wd theta, so the step takes the learning rate lr f and the epsilon eps f, and the weight decay
+wd / f: lr f m / (sqrt(v) + f eps) = lr m / (sqrt(v / f^2) + eps), and the decay lr wd theta is the base algorithm's.
+Without it (the default, and the matched cut) only the learning rate is multiplied.
 """
 
 import torch
 
 
 class LrMultAdamW(torch.optim.AdamW):
-    def __init__(self, params, lr_mult_file=None, log_every=20, **kwargs):
+    def __init__(self, params, lr_mult_file=None, log_every=20, second_moment=False, **kwargs):
         super().__init__(params, **kwargs)
         self.lr_mult_file = str(lr_mult_file) if lr_mult_file else None
         self.log_every = int(log_every)
+        self.second_moment = bool(second_moment)   # True: the factor rescales the second moment (see the module's docstring)
         self.calls = 0          # step() calls on this object (restarts at 0 on a resume; the file's step does not)
         self.consumed = None    # the trainer step whose factor was last applied
         self.last_mult = 1.0
@@ -67,7 +74,8 @@ class LrMultAdamW(torch.optim.AdamW):
         if got is None or (self.consumed is not None and got[0] <= self.consumed):
             return 1.0, False
         if self.consumed is None:
-            print(f"[agn] LrMultAdamW: {self.lr_mult_file}: first factor at trainer step {got[0]}: {got[1]:.3f}", flush=True)
+            what = " (second_moment: AdamW's step with v E^base / E^AGN)" if self.second_moment else ""
+            print(f"[agn] LrMultAdamW: {self.lr_mult_file}: first factor at trainer step {got[0]}: {got[1]:.3f}{what}", flush=True)
         self.consumed = got[0]
         return got[1], True
 
@@ -83,13 +91,22 @@ class LrMultAdamW(torch.optim.AdamW):
                 self._warned = True
         self.last_mult = mult
         saved = [g["lr"] for g in self.param_groups]
+        saved_sm = [(g["eps"], g["weight_decay"]) for g in self.param_groups] if self.second_moment else None
+        if self.second_moment and not mult > 0.0:
+            raise ValueError(f"LrMultAdamW(second_moment=True): factor {mult} from {self.lr_mult_file} is not > 0")
         for g in self.param_groups:
             g["lr"] = g["lr"] * mult
+            if self.second_moment:
+                g["eps"] = g["eps"] * mult
+                g["weight_decay"] = g["weight_decay"] / mult
         try:
             loss = super().step(closure)
         finally:
             for g, lr0 in zip(self.param_groups, saved):
                 g["lr"] = lr0
+            if saved_sm is not None:
+                for g, (eps0, wd0) in zip(self.param_groups, saved_sm):
+                    g["eps"], g["weight_decay"] = eps0, wd0
         if self.log_every > 0 and self.calls % self.log_every == 0:
             print(f"[agn] LrMultAdamW: step {self.calls} (trainer step {self.consumed}): factor {mult:.3f} on lr {saved[0]:.3g} "
                   f"({self.stale} steps without a factor so far)", flush=True)

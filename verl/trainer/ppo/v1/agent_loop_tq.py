@@ -1,5 +1,6 @@
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
-# Modified in 2026 by the AGN authors: optional stop strings for training rollouts ($VERL_ROLLOUT_STOP_V1).
+# Modified in 2026 by the AGN authors: optional stop strings for training rollouts ($VERL_ROLLOUT_STOP_V1), and a prompt's
+# first session id (__session_offset__) for AGN's two-round sampler.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -119,6 +120,9 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             # NOTE: user can dynamically adjust n for each sample here, e.g according to task difficulty.
             config = self.config.actor_rollout_ref.rollout
             n = prompt.pop("__rollout_n__", config.n if not trajectory["validate"] else config.val_kwargs.n)
+            # AGN's two-round sampler: the second round's sessions follow the first round's (s .. G_q - 1), so that the
+            # answers of a prompt have distinct keys
+            n, first = int(n), int(prompt.pop("__session_offset__", 0))
             do_sample = prompt.pop("__do_sample__", True)
 
             run_sampling_params = dict(sampling_params)
@@ -129,7 +133,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             for i in range(n):
                 task = asyncio.create_task(
                     self._run_agent_loop(
-                        run_sampling_params, trajectory=trajectory, trace=trace, session_id=i, **prompt
+                        run_sampling_params, trajectory=trajectory, trace=trace, session_id=first + i, **prompt
                     )
                 )
                 tasks.append(task)

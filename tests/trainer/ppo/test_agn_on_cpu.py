@@ -471,7 +471,7 @@ def test_trigger_force_and_options():
 
 def test_parse_spec():
     assert agn.parse_spec("screen=4,budget=512,ref_g=8") == {"screen": 4, "budget": 512, "ref_g": 8, "std": 0, "ref_ds": 0,
-                                                             "paper": 0}
+                                                             "paper": 0, "two_round": 0}
     assert agn.parse_spec("paper=1,std=1")["paper"] == 1               # the paper's runs allow std without ref_ds
     for bad in ("cap=32", "screen=0", "ref_ds=1", "std=2", "budget", "paper=2", "std=1"):
         with pytest.raises(ValueError):

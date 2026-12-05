@@ -14,14 +14,19 @@
 #     ... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo STAGE=matched bash examples/agn/run_agn.sh
 #     the base algorithm from the step after the fire step, its learning rate at step t multiplied by sqrt(b_t), b_t the
 #     ratio S^AGN / S^base that the AGN run logged at step t (examples/agn/matched_cut.py builds the schedule from its log).
-#   PAPER_EMULATION=1 runs as the paper's runs did (examples/agn/README.md): S^base from the first G answers of every prompt,
-#   Dr. GRPO's base stage on the first 8 of 32 sampled answers, which can then also run as one run (STAGE=agn alone),
-#   PPO's whitening and DAPO's token divisor over all 32 answers, and PPO's row energies over the padded batch.
+#   SAMPLER=two_round (the default) runs AGN as Algorithms 1 to 3 state it: after the switch every prompt gets s = 4 answers,
+#   and each undecided prompt then gets G_q - 4 more from the same weights. SAMPLER=emulated draws 32 answers per prompt in one
+#   round and trains on the ones the two-round sampler would draw (verl/trainer/ppo/agn.py).
+#   PAPER_EMULATION=1 runs as the paper's runs did (examples/agn/README.md; it implies SAMPLER=emulated): S^base from the
+#   first G answers of every prompt, Dr. GRPO's base stage on the first 8 of 32 sampled answers, which can then also run as one
+#   run (STAGE=agn alone), PPO's whitening and DAPO's token divisor over all 32 answers, and PPO's row energies over the padded
+#   batch.
 #
 # Variables: MODEL (a Hugging Face model folder; a folder name starting with "Llama" selects the Llama settings of
 # grpo_v1_overrides.sh), TRAIN and VAL (verl parquet files), OUT (the run's folder: checkpoints, the detector's state, the
 # factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain or matched), AGN_OUT (STAGE=matched: the OUT
-# of the AGN run that continued the same base stage), PAPER_EMULATION (1: as the paper's runs; default 0), SEED (default
+# of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), PAPER_EMULATION
+# (1: as the paper's runs; default 0), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
 # this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2). OUT must not contain spaces, commas or braces
@@ -45,6 +50,14 @@ N_AGN=32                 # answers sampled per prompt when AGN's sampler is emul
 PAPER=${PAPER_EMULATION:-0}
 case "$PAPER" in 0|1) ;; *) echo "PAPER_EMULATION must be 0 or 1"; exit 1 ;; esac
 if [ "$PAPER" = 1 ]; then PAPER_OPT=",paper=1"; PAPER_NOTE=", as the paper's runs (PAPER_EMULATION=1)"; else PAPER_OPT=""; PAPER_NOTE=""; fi
+if [ "$PAPER" = 1 ]; then
+  case "${SAMPLER:-emulated}" in
+    emulated) ;;
+    *) echo "PAPER_EMULATION=1 is the paper's emulation: it needs SAMPLER=emulated"; exit 1 ;;
+  esac
+fi
+SAMPLER=${SAMPLER:-$([ "$PAPER" = 1 ] && echo emulated || echo two_round)}
+case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
 case "$ALGO:$PAPER" in
   drgrpo:1) STAGE=${STAGE:-agn} ;;
   drgrpo:0|ppo:*|dapo:*) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
@@ -80,6 +93,19 @@ if [ -f "$MARK" ]; then
 elif [ "$STAGE" = matched ] || { [ "$STAGE" = agn ] && { [ "$ALGO" != drgrpo ] || [ "$PAPER" != 1 ]; }; }; then
   echo "ERROR: $OUT has no base stage; run STAGE=base first"; exit 1
 fi
+# the folder's sampler. A folder keeps one, except where a stage continues a base stage that has just stopped: the base stage
+# is the base algorithm under both samplers, and the trainer converts the EMAs of the factor file to the next stage's units.
+# A folder of an earlier release, which had only the emulated sampler, has a stage file and no sampler file.
+SMARK=$OUT/sampler
+PREV_SAMPLER=$(cat "$SMARK" 2>/dev/null || true)
+[ -n "$PREV_SAMPLER" ] || [ ! -f "$MARK" ] || PREV_SAMPLER=emulated
+if [ -n "$PREV_SAMPLER" ] && [ "$PREV_SAMPLER" != "$SAMPLER" ]; then
+  if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
+    echo "=== $OUT: its base stage ran with the $PREV_SAMPLER sampler; this stage runs with the $SAMPLER sampler"
+  else
+    echo "ERROR: $OUT holds a run of the $PREV_SAMPLER sampler; it cannot continue with SAMPLER=$SAMPLER"; exit 1
+  fi
+fi
 fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "${1:-$CK}/ag_trigger.json" 2>/dev/null || true; }
 if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
   T=$(fired_step); latest=$(cat "$CK/latest_checkpointed_iteration.txt" 2>/dev/null || echo "")
@@ -103,30 +129,38 @@ if [ "$STAGE" = matched ]; then
     --out "$CK/lr_schedule.txt" || { echo "ERROR: no schedule for the matched cut (has the AGN run in $AGN_OUT reached step $STEPS?)"; exit 1; }
 fi
 if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
+echo "$SAMPLER" > "$SMARK"
 
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G$PAPER_OPT"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
       GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
+if [ "$SAMPLER" = two_round ]; then
+  AGN_SPEC="$AGN_SPEC,two_round=1"; N_STAGE=$G; FEED="1,two_round=1"   # the algorithms' units; rollout.n stays G
+  SECOND_MOMENT=",second_moment:True"                                 # the algorithms' step: AdamW with v_t E^base / E^AGN
+else
+  N_STAGE=$N_AGN; FEED=$((N_AGN / G))$PAPER_OPT; SECOND_MOMENT=""
+fi
 N=$G
 OPT=()
 if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
   export GRPO_AG_TRIGGER=$TRIG GRPO_AG_TRIGGER_FILE=$CK/ag_trigger.json GRPO_AG_LR_MULT_FILE=$CK/lr_mult.txt
+  [ "$STAGE" = agn ] || SECOND_MOMENT=""
   OPT=(actor_rollout_ref.actor.optim.optimizer_impl=verl.trainer.ppo.refnorm_adamw actor_rollout_ref.actor.optim.optimizer=LrMultAdamW
-       "actor_rollout_ref.actor.optim.override_optimizer_config={lr_mult_file:$CK/lr_mult.txt}")
+       "actor_rollout_ref.actor.optim.override_optimizer_config={lr_mult_file:$CK/lr_mult.txt$SECOND_MOMENT}")
   case "$STAGE:$ALGO" in
     base:drgrpo) if [ "$PAPER" = 1 ]; then          # the paper's Dr. GRPO runs: the base algorithm on the first 8 of 32 answers
                    N=$N_AGN; export GRPO_ADAPTIVE_G=$AGN_SPEC GRPO_AG_TRIGGER_STOP=1
                  else                               # the base algorithm itself, with its own G answers per prompt
-                   export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT
+                   export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$FEED
                  fi ;;
-    base:*)      export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT ;;
-    agn:*)       N=$N_AGN
+    base:*)      export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$FEED ;;
+    agn:*)       N=$N_STAGE
                  export GRPO_ADAPTIVE_G=$AGN_SPEC ;;
-    plain:*)     export GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT ;;   # after the base stage: factor 1, the EMAs kept going
+    plain:*)     export GRPO_AG_LR_MULT_FEED=$FEED ;;   # after the base stage: factor 1, the EMAs kept going
     # the matched cut: as plain, with the schedule's factor in place of 1 from the step after the fire step
-    matched:*)   export GRPO_AG_LR_MULT_FEED=$((N_AGN / G))$PAPER_OPT GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
+    matched:*)   export GRPO_AG_LR_MULT_FEED=$FEED GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
   esac
 fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
@@ -158,7 +192,13 @@ esac
 VAL_BEFORE=True
 [ -f "$CK/latest_checkpointed_iteration.txt" ] && VAL_BEFORE=False
 RUN=$(basename "$OUT")
-echo "=== $RUN: $ALGO, stage $STAGE, $N answers per prompt, seed $SEED, lr $LR, $BATCH prompts per update, $STEPS steps$PAPER_NOTE"
+if [ "$STAGE" = agn ] && [ "$SAMPLER" = two_round ]; then
+  ANSWERS="4 answers per prompt, then G_q - 4 more per undecided prompt (the two-round sampler)"
+else
+  ANSWERS="$N answers per prompt"
+fi
+echo "=== $RUN: $ALGO, stage $STAGE, $ANSWERS, sampler $SAMPLER, seed $SEED, lr $LR, $BATCH prompts per update," \
+     "$STEPS steps$PAPER_NOTE"
 env | grep -E '^GRPO_' | sort | sed 's/^/    /' || true
 "${PYTHON:-python3}" -m verl.trainer.main_ppo \
     data.train_files="$TRAIN" \
