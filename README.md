@@ -1,3 +1,9 @@
+> **This repository adds AGN to verl.** AGN is the method of *Beyond Chance: Measuring and Reducing Within-Task Forgetting in
+> RLVR* (Algorithms 1 to 3: AGN on Dr. GRPO, PPO and DAPO). It is verl at commit
+> [`0ed63af`](https://github.com/volcengine/verl/commit/0ed63af8a1e1a36e9cccbb47323c2e4d15cda7f6) with AGN added on top.
+> It also runs the matched cut (Algorithm 4), the learning-rate cut the paper compares AGN with.
+> See [examples/agn/README.md](examples/agn/README.md). The rest of this page is verl's README.
+
 <div align="center">
  👋 Hi, everyone!
     verl is a RL training library initiated by <b>ByteDance Seed team</b> and maintained by the verl community.
