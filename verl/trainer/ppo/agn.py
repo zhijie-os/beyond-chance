@@ -23,13 +23,20 @@ budget of answers per update.
    it and at which h_{t - window} - h_t < frac (h_0 - h_t): the last window used less than `frac` of the entropy used so
    far. It stays fired. The base algorithm runs unchanged up to and including the fire step, and AGN acts from the next step.
 
-2. The answer reallocation (plan). A prompt's first `screen` answers are its screen. A prompt whose screen answers are all
-   right or all wrong is decided and stops at `screen` answers. The undecided prompts share the rest of the budget evenly
-   (the first ones in batch order get one more), so an undecided prompt q has G_q answers. Under Dr. GRPO and DAPO the
-   advantages of q are computed over its G_q answers and multiplied by (G - 1) / (G_q - 1), and a decided prompt's are 0.
-   Under PPO the critic's per-token advantages are kept. Those of q are multiplied by G / G_q, and a decided prompt's answers
-   leave the actor's loss. The critic trains on the answers AGN draws: the screens of the decided prompts and the G_q
-   answers of the undecided ones (critic_row_subset).
+2. The answer reallocation. A prompt's first `screen` answers are its screen. A prompt whose screen answers are all right
+   or all wrong is decided and stops at `screen` answers. The undecided prompts share the rest of the budget evenly, so an
+   undecided prompt q has G_q answers. Under Dr. GRPO and DAPO the advantages of q are computed over its G_q answers and
+   multiplied by (G - 1) / (G_q - 1), and a decided prompt's are 0. Under PPO the critic's per-token advantages are kept.
+   Those of q are multiplied by G / G_q, and a decided prompt's answers leave the actor's loss. The critic trains on the
+   answers AGN draws: the screens of the decided prompts and the G_q answers of the undecided ones.
+
+   The two-round sampler (option two_round=1; two_round_plan, two_round_update) runs this as Algorithms 1 to 3 state it.
+   After the switch every prompt gets `screen` answers in a first round (sessions 0 .. s - 1). Every undecided prompt then
+   gets G_q - s more answers in a second round from the same weights (sessions s .. G_q - 1), with
+   G_q = G + floor((G - s) |D| / |U|) (Equation (10); no cap, and the sum of G_q over the prompts is at most B). The update's
+   batch holds exactly these answers, so every sum below is in the algorithms' units and uses only answers the two rounds
+   drew. The trainer runs the two rounds (PPOTrainer._agn_two_round_sample) and the update (PPOTrainer._agn_two_round).
+   Without the option, the emulation below runs instead (plan).
 
 3. The second-moment correction. AdamW divides its step by the square root of its second-moment estimate, which follows
    the noise of the gradient. AGN lowers that noise, so without a correction the step would grow. The trainer keeps the
@@ -40,12 +47,20 @@ budget of answers per update.
    DAPO itself would train on, P mixed groups of G - 1 each (a constant). Each has the expected value of the base
    algorithm's sum. The learning rate of the step is multiplied by sqrt(EMA(S^AGN) / EMA(S^base)) (noise_ema; the
    optimizer is verl.trainer.ppo.refnorm_adamw.LrMultAdamW). Before the switch both EMAs take the base algorithm's own
-   sum, so the factor is 1.
+   sum, so the factor is 1. With the two-round sampler the step is the algorithms' instead (line 22 of Algorithm 1, line 23
+   of Algorithms 2 and 3): AdamW's step with the second moment v_t EMA(S^base) / EMA(S^AGN) in place of v_t, and AdamW's
+   epsilon and weight decay as the base algorithm's (LrMultAdamW's second_moment=True). Under DAPO, S^base is then
+   P (G - 1) at every update, before the switch too (Algorithm 3, line 19); the factor before the switch stays 1.
 
-The emulation of AGN's sampler. A sampler that stops a decided prompt at its screen needs two rounds of generation. Our runs
-emulate it instead: after the switch every prompt has n = 32 answers sampled (rollout.n=32), and the update uses only the
-answers AGN would have drawn. The answers of a prompt are independent draws, so this update has the same distribution as
-that of the two-round sampler. Four consequences:
+   Units. The EMAs of a run of the two-round sampler are the algorithms' sums, and its factor file says "units=1". Those of
+   the emulation are (n / G)^2 times them (n = 32 sampled answers per prompt, G = 8: EMULATION_UNITS = 4), and its factor
+   file says nothing. A run continuing another run's file converts the EMAs to its own units (ema_units_factor), so that
+   a run of the two-round sampler can continue a base stage of the emulation.
+
+The emulation of AGN's sampler (without two_round=1). A sampler that stops a decided prompt at its screen needs two rounds
+of generation. The emulation draws one round instead: after the switch every prompt has n = 32 answers sampled
+(rollout.n=32), and the update uses only the answers AGN would have drawn. The answers of a prompt are independent draws, so
+this update has the same distribution as that of the two-round sampler. It differs from the two-round sampler here:
   * each prompt's answers are taken in a random order, drawn from the step and the prompt, before the screen looks at them,
     because verl hands the batch to the trainer sorted by length;
   * the loss averages over all n answers of the batch, so each weight above is multiplied by n / G, which gives every prompt
@@ -55,12 +70,14 @@ that of the two-round sampler. Four consequences:
     (token_divisor_scale);
   * PPO whitens its advantages over its batch. The trainer whitens them again with the mean and the variance of the
     screens' tokens, which have the same mix of prompts as the base algorithm's batch (screen_whiten_stats);
-  * G_q is at most n, the answers a prompt has.
+  * G_q is at most n, the answers a prompt has, and the r answers that the floor of Equation (10) leaves go one each to the
+    first r undecided prompts in batch order, so that the update uses the whole budget (plan);
+  * the learning rate of the step is multiplied by the factor, and AdamW's epsilon and weight decay are left as they are.
 AGN's update and the second-moment correction use no answer that the two-round sampler would not draw. (plan's
 diagnostics a_live and false_stops look at the first G answers of the decided prompts too; they are only logged.)
 Before the switch every algorithm runs its base stage: the base algorithm itself, with its own G answers per prompt, up to
-the fire step, so the detector reads the entropy of the answers the update trains on. AGN resumes from that checkpoint
-with n = 32 (examples/agn/run_agn.sh STAGE=base, then STAGE=agn).
+the fire step, so the detector reads the entropy of the answers the update trains on. AGN resumes from that checkpoint,
+with n = 32 under the emulation (examples/agn/run_agn.sh STAGE=base, then STAGE=agn).
 
 The matched cut (Algorithm 4 of the paper, examples/agn/run_agn.sh STAGE=matched) is not part of AGN. It is the run the paper
 compares AGN with: the base algorithm whose learning rate at update t > tau is multiplied by sqrt(b_t), b_t = S^AGN / S^base
@@ -75,8 +92,9 @@ import zlib
 import numpy as np
 
 # The options of GRPO_ADAPTIVE_G. std=1 keeps DAPO's per-group standard-deviation normalisation of the advantages, and
-# ref_ds=1 takes S^base from the batch DAPO itself trains on. Both are for DAPO only.
-SPEC_DEFAULTS = {"screen": 4, "budget": 512, "ref_g": 8, "std": 0, "ref_ds": 0}
+# ref_ds=1 takes S^base from the batch DAPO itself trains on. Both are for DAPO only. two_round=1 runs the two-round
+# sampler (Algorithms 1 to 3 as stated) in place of the emulation.
+SPEC_DEFAULTS = {"screen": 4, "budget": 512, "ref_g": 8, "std": 0, "ref_ds": 0, "two_round": 0}
 
 
 def parse_spec(spec, defaults=None):
@@ -89,8 +107,12 @@ def parse_spec(spec, defaults=None):
         if not sep or k not in out:
             raise ValueError(f"AGN option must be one of {sorted(out)} as k=v, got {part!r}")
         out[k] = int(v)
-    if out["screen"] < 1 or out["ref_g"] < 2 or out["budget"] < 1 or out["std"] not in (0, 1) or out["ref_ds"] not in (0, 1):
+    if (out["screen"] < 1 or out["ref_g"] < 2 or out["budget"] < 1 or out["std"] not in (0, 1) or out["ref_ds"] not in (0, 1)
+            or out.get("two_round", 0) not in (0, 1)):
         raise ValueError(f"bad AGN options {out}")
+    if out.get("two_round", 0):
+        if not 2 <= out["screen"] < out["ref_g"] or out["budget"] % out["ref_g"]:
+            raise ValueError(f"AGN two_round=1 needs 2 <= screen < ref_g and a budget of P x ref_g answers, got {out}")
     if out["ref_ds"] and not out["std"]:
         raise ValueError("AGN: ref_ds=1 is DAPO's reference and needs std=1")
     if out["std"] and not out["ref_ds"]:
@@ -341,8 +363,238 @@ def token_divisor_scale(lengths, uids, ok, screen, ref_g, seed=None):
     return out
 
 
+# ---- The two-round sampler: Algorithms 1 to 3 as stated (option two_round=1) ---------------------------------------------
+
+
+def key_fields(key):
+    """verl's v1 trainer names an answer '{uid}_{session}_{index}': (uid, session, index)."""
+    uid, session, index = str(key).rsplit("_", 2)
+    return uid, int(session), int(index)
+
+
+def two_round_plan(prompt_uids, keys, scores, screen=4, ref_g=8):
+    """Lines 8 and 9 of Algorithms 1 and 2 (9 and 10 of Algorithm 3), on the first round's answers: the decided prompts D, the
+    undecided ones U and their G_q.
+
+    prompt_uids: the update's P prompts, in the order drawn. keys, scores: the first round's answers ('{uid}_{session}_{index}'
+    with sessions 0 .. screen - 1 and one output per session, index 0) and their scores, the sum of the answer's rewards (under
+    DAPO the shaped score R + R_len). An answer is right when its score is > 0. A prompt is decided when its `screen` answers
+    are all right or all wrong, and undecided otherwise. Every undecided prompt gets G_q = ref_g + floor((ref_g - screen) |D| /
+    |U|) (Equation (10)): no cap, and the sum of G_q over the prompts is at most P ref_g. A prompt whose screen lacks a session
+    (a generation that failed) is neither decided nor undecided: it is listed under "failed" and gets no update.
+
+    Returns a dict: prompts (the uids), decided_right, decided_wrong, undecided and failed (lists of uids, in the order of
+    prompt_uids), g ({uid: G_q} of the undecided prompts), right ({uid: [is answer i of the screen right, i = 0 .. screen - 1]}
+    of the judged prompts), screen and ref_g."""
+    screen, ref_g = int(screen), int(ref_g)
+    if not 2 <= screen < ref_g:
+        raise ValueError(f"two_round_plan: needs 2 <= screen < ref_g, got screen {screen}, ref_g {ref_g}")
+    prompts = [str(u) for u in prompt_uids]
+    if len(set(prompts)) != len(prompts):
+        raise ValueError("two_round_plan: a prompt uid is listed twice")
+    keys, scores = list(keys), list(scores)
+    if len(keys) != len(scores):
+        raise ValueError(f"two_round_plan: {len(keys)} keys and {len(scores)} scores")
+    got = {u: {} for u in prompts}
+    for key, sc in zip(keys, scores):
+        uid, session, index = key_fields(key)
+        if uid not in got:
+            raise ValueError(f"two_round_plan: answer {key} belongs to no prompt of this update")
+        if index != 0:
+            raise ValueError(f"two_round_plan: answer {key} is output {index} of its session; one output per answer is "
+                             f"expected")
+        if not 0 <= session < screen:
+            raise ValueError(f"two_round_plan: the first round has sessions 0 to {screen - 1}, got {key}")
+        if session in got[uid]:
+            raise ValueError(f"two_round_plan: session {session} of prompt {uid} is listed twice")
+        got[uid][session] = float(sc)
+    out = {"prompts": prompts, "decided_right": [], "decided_wrong": [], "undecided": [], "failed": [], "g": {}, "right": {},
+           "screen": screen, "ref_g": ref_g}
+    for u in prompts:
+        if len(got[u]) != screen:
+            out["failed"].append(u)
+            continue
+        right = [got[u][i] > 0.0 for i in range(screen)]
+        out["right"][u] = right
+        if all(right):
+            out["decided_right"].append(u)
+        elif not any(right):
+            out["decided_wrong"].append(u)
+        else:
+            out["undecided"].append(u)
+    n_decided = len(out["decided_right"]) + len(out["decided_wrong"])
+    if out["undecided"]:
+        g_q = ref_g + ((ref_g - screen) * n_decided) // len(out["undecided"])
+        out["g"] = {u: g_q for u in out["undecided"]}
+    return out
+
+
+def two_round_rows(keys, ok):
+    """Per row of a batch: (uid, session) from its key. Rows with ok False (verl's no-op padding rows) get uid None and
+    session -1. Returns (uids: object array, sessions: int array). A row that is not output 0 of its session is refused."""
+    ok = np.asarray(ok, dtype=bool)
+    keys = list(keys)
+    if len(keys) != len(ok):
+        raise ValueError(f"two_round_rows: {len(keys)} keys and {len(ok)} rows")
+    uids = np.empty(len(keys), dtype=object)
+    sessions = np.full(len(keys), -1, dtype=np.int64)
+    for i in np.flatnonzero(ok):
+        uid, session, index = key_fields(keys[i])
+        if index != 0:
+            raise ValueError(f"two_round_rows: row {i} ({keys[i]}) is output {index} of its session; one output per answer is "
+                             f"expected")
+        uids[i], sessions[i] = uid, session
+    return uids, sessions
+
+
+def _two_round_groups(uids, sessions, ok, plan):
+    """uid -> the rows of the prompt, by session. Checks that the batch holds the answers the two rounds drew for the plan: each
+    row belongs to a prompt of the plan and each (prompt, session) is in it once; a decided prompt has its screen (sessions 0 ..
+    s - 1); an undecided prompt has its screen and second-round sessions below G_q (all of them unless a generation failed); a
+    failed prompt has no second-round answer."""
+    s = plan["screen"]
+    groups = {u: [] for u in plan["prompts"]}
+    seen = set()
+    for i in np.flatnonzero(np.asarray(ok, dtype=bool)):
+        u, sess = uids[i], int(sessions[i])
+        if u not in groups:
+            raise ValueError(f"two_round_update: row {i} belongs to prompt {u}, which is not one of this update's")
+        if (u, sess) in seen:
+            raise ValueError(f"two_round_update: session {sess} of prompt {u} is in the batch twice")
+        seen.add((u, sess))
+        groups[u].append(int(i))
+    decided = set(plan["decided_right"]) | set(plan["decided_wrong"])
+    for u, rows in groups.items():
+        rows.sort(key=lambda i: int(sessions[i]))
+        have = {int(sessions[i]) for i in rows}
+        if u in decided and have != set(range(s)):
+            raise ValueError(f"two_round_update: decided prompt {u} has sessions {sorted(have)}, not its screen 0 to {s - 1}")
+        if u in plan["g"] and not set(range(s)) <= have <= set(range(plan["g"][u])):
+            raise ValueError(f"two_round_update: undecided prompt {u} has sessions {sorted(have)}; expected its screen and "
+                             f"sessions below G_q = {plan['g'][u]}")
+        if u in plan["failed"] and not have <= set(range(s)):
+            raise ValueError(f"two_round_update: prompt {u}, whose screen failed, has second-round sessions {sorted(have)}")
+    return groups
+
+
+def two_round_screen_rows(uids, sessions, ok, plan):
+    """The rows of the screens (sessions 0 .. s - 1) of the prompts the screen judged, decided or undecided: the first round's
+    answers. PPO's whitening after the switch (Algorithm 2) and DAPO's token count (Algorithm 3) are taken over them. Sorted."""
+    groups = _two_round_groups(uids, sessions, ok, plan)
+    s = plan["screen"]
+    rows = [i for u in plan["right"] for i in groups[u] if sessions[i] < s]
+    return np.asarray(sorted(rows), dtype=np.int64)
+
+
+def two_round_update(uids, sessions, score, ok, plan, mode="grpo", std=False, std_eps=1e-6, row_energy=None):
+    """One update of AGN with the two-round sampler, on a batch that holds exactly the answers the two rounds drew for `plan`
+    (two_round_plan of the first round; checked): the advantages and the two sums of Algorithms 1 to 3.
+
+    uids, sessions: two_round_rows of the batch's keys. score: per row, the sum of the answer's rewards (under DAPO the shaped
+    score). ok: False for verl's padding rows. mode: "grpo" (Dr. GRPO; DAPO with std) or "ppo". row_energy (PPO only): per
+    row, the sum over its tokens of the squared advantage after PPO's whitening over the screens, before AGN's weight.
+
+    The screen of the batch must judge as the plan did (the same rewards). An undecided prompt q with n_q answers (G_q unless a
+    generation failed) gets, under Dr. GRPO, the advantages (G - 1) / (n_q - 1) (R_i - mean of its R) (Algorithm 1, line 12);
+    under DAPO (std) the centred rewards are first divided by their standard deviation (ddof 1) plus std_eps, as verl's GRPO
+    advantage (Algorithm 3, line 13); under PPO its rows get the multiplier G / n_q on PPO's own advantages (Algorithm 2,
+    line 13). Every other row gets 0.
+
+    Returns (adv, info, s_agn, s_base). adv: per row, the advantage (grpo) or the multiplier (ppo). s_agn: the sum of AGN's
+    squared advantages (PPO: multiplier^2 x the row's energy). s_base: Dr. GRPO, (G - 1) / (s - 1) sum_q sum_{i <= s}
+    (R_qi - mean of q's screen)^2 over the judged prompts' screens (Algorithm 1, line 18); PPO, G / s times the screens'
+    energies (Algorithm 2, line 19); DAPO, P (G - 1), P the prompts of the update (Algorithm 3, line 19). info: groups (P),
+    decided, decided_right, decided_wrong, live (|U|), failed, short (undecided prompts with fewer answers than G_q), g_live
+    (the G_q), answers (the batch's answers), budget_used (the sum of G_q over the judged prompts) and rows_kept (rows with a
+    gradient)."""
+    if mode not in ("grpo", "ppo"):
+        raise ValueError(f"two_round_update: mode must be 'grpo' or 'ppo', got {mode!r}")
+    if std and mode == "ppo":
+        raise ValueError("two_round_update: std is for the grpo mode (DAPO)")
+    s, G = int(plan["screen"]), int(plan["ref_g"])
+    score = np.asarray(score, dtype=np.float64)
+    ok = np.asarray(ok, dtype=bool)
+    groups = _two_round_groups(uids, sessions, ok, plan)
+    for u, right in plan["right"].items():
+        got = [bool(score[i] > 0.0) for i in groups[u] if sessions[i] < s]
+        if got != list(right):
+            raise ValueError(f"two_round_update: the screen of prompt {u} in the batch ({got}) is not the one sampled "
+                             f"({right})")
+    adv = np.zeros(len(score), dtype=np.float64)
+    info = {"groups": len(plan["prompts"]), "decided_right": len(plan["decided_right"]),
+            "decided_wrong": len(plan["decided_wrong"]), "live": len(plan["undecided"]), "failed": len(plan["failed"]),
+            "short": 0, "g_live": [plan["g"][u] for u in plan["undecided"]], "answers": int(ok.sum()), "rows_kept": 0}
+    info["decided"] = info["decided_right"] + info["decided_wrong"]
+    info["budget_used"] = s * info["decided"] + sum(info["g_live"])
+    for u in plan["undecided"]:
+        rows = groups[u]
+        n = len(rows)
+        if n < plan["g"][u]:
+            info["short"] += 1
+        if n < 2:
+            continue
+        if mode == "ppo":
+            adv[rows] = G / n
+        else:
+            r = score[rows]
+            c = r - r.mean()
+            if std:
+                c = c / (float(r.std(ddof=1)) + std_eps)
+            adv[rows] = (G - 1) / (n - 1) * c
+        info["rows_kept"] += n
+    judged = [groups[u] for u in plan["right"]]
+    if mode == "ppo":
+        if row_energy is None:
+            raise ValueError("two_round_update: PPO needs row_energy")
+        e = np.asarray(row_energy, dtype=np.float64)
+        s_agn = float((adv ** 2 * e).sum())
+        s_base = float(sum(G / s * e[[i for i in rows if sessions[i] < s]].sum() for rows in judged))
+    else:
+        s_agn = float((adv ** 2).sum())
+        if std:
+            s_base = float(len(plan["prompts"]) * (G - 1))
+        else:
+            s_base = 0.0
+            for rows in judged:
+                r = score[[i for i in rows if sessions[i] < s]]
+                s_base += (G - 1) / (s - 1) * float(((r - r.mean()) ** 2).sum())
+    return adv, info, s_agn, s_base
+
+
+def two_round_token_scale(lengths, ok, screen_rows, screen, ref_g):
+    """DAPO's token-mean loss divides by the batch's response tokens, N_batch. Algorithm 3 divides by N_tok = G / s times the
+    screens' tokens (line 14 and its note). Returns N_batch / N_tok: the trainer multiplies the advantages by it, so that the
+    loss divides by N_tok (a positive factor on the advantage scales the clipped objective by the same factor). lengths: per
+    row, the response tokens as the loss counts them; ok: False for verl's padding rows (which have none); screen_rows:
+    two_round_screen_rows."""
+    lens = np.asarray(lengths, dtype=np.float64)
+    n_batch = float(lens[np.asarray(ok, dtype=bool)].sum())
+    n_tok = float(ref_g) / float(screen) * float(lens[np.asarray(screen_rows, dtype=np.int64)].sum())
+    if n_tok <= 0.0:
+        raise ValueError("two_round_token_scale: the screens have no tokens")
+    return n_batch / n_tok
+
+
+def parse_feed_opts(text):
+    """GRPO_AG_LR_MULT_FEED: '<n / G>' or '1,two_round=1' -> {"scale", "two_round"}. two_round=1: a run before (or beside) an
+    AGN stage of the two-round sampler. Its sums are the algorithms' own (scale 1), and under DAPO the base sum is P (G - 1)
+    (Algorithm 3, line 19)."""
+    form = "'<n / G>' or '1,two_round=1'"
+    head, _, rest = (text or "").replace(" ", "").partition(",")
+    try:
+        scale = float(head)
+    except ValueError:
+        raise ValueError(f"GRPO_AG_LR_MULT_FEED must be {form}, got {text!r}") from None
+    if rest not in ("", "two_round=0", "two_round=1") or not (np.isfinite(scale) and scale > 0.0):
+        raise ValueError(f"GRPO_AG_LR_MULT_FEED must be {form}, got {text!r}")
+    if rest == "two_round=1" and scale != 1.0:
+        raise ValueError(f"GRPO_AG_LR_MULT_FEED: the two-round sampler's sums are the algorithms' own (scale 1), got {text!r}")
+    return {"scale": scale, "two_round": rest == "two_round=1"}
+
+
 def parse_feed(text):
-    """GRPO_AG_LR_MULT_FEED: '<n / G>' -> the scale n / G (a number > 0)."""
+    """GRPO_AG_LR_MULT_FEED: '<n / G>' -> the scale n / G (a number > 0). The emulation's form (parse_feed_opts also reads the
+    two-round sampler's)."""
     try:
         scale = float((text or "").replace(" ", ""))
     except ValueError:
@@ -378,7 +630,8 @@ def noise_ema(state, s_ag, s_ref, beta2=0.999):
 def read_lr_mult_file(path):
     """The trainer's factor file: (step, factor, ema_agn, ema_base), the EMAs None when the file has the form "<step> <factor>";
     None when the file is missing or unreadable. The trainer writes "<step> <factor> <ema_agn> <ema_base> ema" at every update
-    and a resumed run continues its EMAs from it (LrMultAdamW reads the first two fields)."""
+    (followed by "units=<u>" when its sums are not in EMULATION_UNITS) and a resumed run continues its EMAs from it
+    (LrMultAdamW reads the first two fields)."""
     try:
         with open(path) as f:
             parts = f.read().split()
@@ -388,6 +641,35 @@ def read_lr_mult_file(path):
         return step, factor, None, None
     except (OSError, ValueError, IndexError):
         return None
+
+
+# The units of the EMAs of the second-moment correction (part 3 of the module's docstring), as n / G: the emulation's sums are
+# (n / G)^2 times the algorithms' sums (its weights carry n / G). The release's emulation samples n = 32 answers per prompt
+# with G = 8, and a factor file that names no units holds sums in these units. The two-round sampler's units are 1.
+EMULATION_UNITS = 4.0
+
+
+def read_lr_mult_units(path):
+    """The units (n / G) of the EMAs in the trainer's factor file: its "units=<u>" field, or EMULATION_UNITS when it has none.
+    Raises ValueError on a units field that is not a number > 0 and OSError when the file cannot be read."""
+    with open(path) as f:
+        parts = f.read().split()
+    for part in parts[4:]:
+        if part.startswith("units="):
+            try:
+                units = float(part[len("units="):])
+            except ValueError:
+                units = 0.0
+            if not (np.isfinite(units) and units > 0.0):
+                raise ValueError(f"{path}: bad units field {part!r}")
+            return units
+    return EMULATION_UNITS
+
+
+def ema_units_factor(file_units, run_units):
+    """The factor that converts EMAs of sums in `file_units` to `run_units` (both n / G): (run_units / file_units)^2. A run of
+    the two-round sampler (units 1) that continues a base stage of the emulation (units 4) multiplies its EMAs by 1/16."""
+    return (float(run_units) / float(file_units)) ** 2
 
 
 TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0}

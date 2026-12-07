@@ -14,12 +14,15 @@
 #     ... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo STAGE=matched bash examples/agn/run_agn.sh
 #     the base algorithm from the step after the fire step, its learning rate at step t multiplied by sqrt(b_t), b_t the
 #     ratio S^AGN / S^base that the AGN run logged at step t (examples/agn/matched_cut.py builds the schedule from its log).
+#   SAMPLER=two_round (the default) runs AGN as Algorithms 1 to 3 state it: after the switch every prompt gets s = 4 answers,
+#   and each undecided prompt then gets G_q - 4 more from the same weights. SAMPLER=emulated draws 32 answers per prompt in one
+#   round and trains on the ones the two-round sampler would draw (verl/trainer/ppo/agn.py).
 #
 # Variables: MODEL (a Hugging Face model folder; a folder name starting with "Llama" selects the Llama settings of
 # grpo_v1_overrides.sh), TRAIN and VAL (verl parquet files), OUT (the run's folder: checkpoints, the detector's state, the
 # factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain or matched), AGN_OUT (STAGE=matched: the OUT
-# of the AGN run that continued the same base stage), SEED (default 0), NGPU (GPUs on this node, default 1), STEPS (default
-# 300), LR (default 3e-6), BATCH (prompts per update, default 64),
+# of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), SEED (default
+# 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
 # this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2). OUT must not contain spaces, commas or braces
 # (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default python3).
@@ -39,6 +42,8 @@ BATCH=${BATCH:-64}
 TEST_FREQ=${TEST_FREQ:-20}
 G=8                      # answers per prompt of the base algorithm
 N_AGN=32                 # answers sampled per prompt when AGN's sampler is emulated
+SAMPLER=${SAMPLER:-two_round}
+case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
 case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
@@ -73,6 +78,19 @@ if [ -f "$MARK" ]; then
 elif [ "$STAGE" = matched ] || [ "$STAGE" = agn ]; then
   echo "ERROR: $OUT has no base stage; run STAGE=base first"; exit 1
 fi
+# the folder's sampler. A folder keeps one, except where a stage continues a base stage that has just stopped: the base stage
+# is the base algorithm under both samplers, and the trainer converts the EMAs of the factor file to the next stage's units.
+# A folder of an earlier release, which had only the emulated sampler, has a stage file and no sampler file.
+SMARK=$OUT/sampler
+PREV_SAMPLER=$(cat "$SMARK" 2>/dev/null || true)
+[ -n "$PREV_SAMPLER" ] || [ ! -f "$MARK" ] || PREV_SAMPLER=emulated
+if [ -n "$PREV_SAMPLER" ] && [ "$PREV_SAMPLER" != "$SAMPLER" ]; then
+  if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
+    echo "=== $OUT: its base stage ran with the $PREV_SAMPLER sampler; this stage runs with the $SAMPLER sampler"
+  else
+    echo "ERROR: $OUT holds a run of the $PREV_SAMPLER sampler; it cannot continue with SAMPLER=$SAMPLER"; exit 1
+  fi
+fi
 fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "${1:-$CK}/ag_trigger.json" 2>/dev/null || true; }
 if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
   T=$(fired_step); latest=$(cat "$CK/latest_checkpointed_iteration.txt" 2>/dev/null || echo "")
@@ -96,25 +114,33 @@ if [ "$STAGE" = matched ]; then
     --out "$CK/lr_schedule.txt" || { echo "ERROR: no schedule for the matched cut (has the AGN run in $AGN_OUT reached step $STEPS?)"; exit 1; }
 fi
 if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
+echo "$SAMPLER" > "$SMARK"
 
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
       GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
+if [ "$SAMPLER" = two_round ]; then
+  AGN_SPEC="$AGN_SPEC,two_round=1"; N_STAGE=$G; FEED="1,two_round=1"   # the algorithms' units; rollout.n stays G
+  SECOND_MOMENT=",second_moment:True"                                 # the algorithms' step: AdamW with v_t E^base / E^AGN
+else
+  N_STAGE=$N_AGN; FEED=$((N_AGN / G)); SECOND_MOMENT=""
+fi
 N=$G
 OPT=()
 if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
   export GRPO_AG_TRIGGER=$TRIG GRPO_AG_TRIGGER_FILE=$CK/ag_trigger.json GRPO_AG_LR_MULT_FILE=$CK/lr_mult.txt
+  [ "$STAGE" = agn ] || SECOND_MOMENT=""
   OPT=(actor_rollout_ref.actor.optim.optimizer_impl=verl.trainer.ppo.refnorm_adamw actor_rollout_ref.actor.optim.optimizer=LrMultAdamW
-       "actor_rollout_ref.actor.optim.override_optimizer_config={lr_mult_file:$CK/lr_mult.txt}")
+       "actor_rollout_ref.actor.optim.override_optimizer_config={lr_mult_file:$CK/lr_mult.txt$SECOND_MOMENT}")
   case "$STAGE:$ALGO" in
-    base:*)      export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$((N_AGN / G)) ;;   # the base algorithm, its own G answers
-    agn:*)       N=$N_AGN
+    base:*)      export GRPO_AG_TRIGGER_STOP=1 GRPO_AG_LR_MULT_FEED=$FEED ;;   # the base algorithm, its own G answers
+    agn:*)       N=$N_STAGE
                  export GRPO_ADAPTIVE_G=$AGN_SPEC ;;
-    plain:*)     export GRPO_AG_LR_MULT_FEED=$((N_AGN / G)) ;;   # after the base stage: factor 1, the EMAs kept going
+    plain:*)     export GRPO_AG_LR_MULT_FEED=$FEED ;;   # after the base stage: factor 1, the EMAs kept going
     # the matched cut: as plain, with the schedule's factor in place of 1 from the step after the fire step
-    matched:*)   export GRPO_AG_LR_MULT_FEED=$((N_AGN / G)) GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
+    matched:*)   export GRPO_AG_LR_MULT_FEED=$FEED GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
   esac
 fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
@@ -146,7 +172,12 @@ esac
 VAL_BEFORE=True
 [ -f "$CK/latest_checkpointed_iteration.txt" ] && VAL_BEFORE=False
 RUN=$(basename "$OUT")
-echo "=== $RUN: $ALGO, stage $STAGE, $N answers per prompt, seed $SEED, lr $LR, $BATCH prompts per update, $STEPS steps"
+if [ "$STAGE" = agn ] && [ "$SAMPLER" = two_round ]; then
+  ANSWERS="4 answers per prompt, then G_q - 4 more per undecided prompt (the two-round sampler)"
+else
+  ANSWERS="$N answers per prompt"
+fi
+echo "=== $RUN: $ALGO, stage $STAGE, $ANSWERS, sampler $SAMPLER, seed $SEED, lr $LR, $BATCH prompts per update, $STEPS steps"
 env | grep -E '^GRPO_' | sort | sed 's/^/    /' || true
 "${PYTHON:-python3}" -m verl.trainer.main_ppo \
     data.train_files="$TRAIN" \

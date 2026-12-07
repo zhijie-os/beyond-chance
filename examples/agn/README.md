@@ -11,15 +11,17 @@ Everything else is verl as it was at `0ed63af`.
 | File | What it holds |
 |---|---|
 | `verl/trainer/ppo/agn.py` | The method: the plateau detector, the answer reallocation and the two sums of the second-moment correction (numpy only). Also the reader of the matched cut's schedule |
-| `verl/trainer/ppo/refnorm_adamw.py` | `LrMultAdamW`: AdamW with the correction's factor applied to each step |
-| `verl/trainer/ppo/v1/trainer_base.py` | Changed: runs AGN on every update (`PPOTrainer._agn`), trains PPO's critic on AGN's answers, and can stop at the detector's fire step. In the matched cut it applies the schedule's factor |
-| `verl/trainer/ppo/v1/agent_loop_tq.py` | Changed: optional stop strings for training answers (used for Llama models) |
+| `verl/trainer/ppo/refnorm_adamw.py` | `LrMultAdamW`: AdamW with the correction applied to each step |
+| `verl/trainer/ppo/v1/trainer_base.py` | Changed: runs AGN on every update (`PPOTrainer._agn`), draws the two rounds of AGN's sampler, trains PPO's critic on AGN's answers, and can stop at the detector's fire step. In the matched cut it applies the schedule's factor |
+| `verl/trainer/ppo/v1/agent_loop_tq.py` | Changed: optional stop strings for training answers (used for Llama models), and the first session number of a prompt (the second round's answers follow the first round's) |
 | `examples/agn/grpo_v1_overrides.sh` | Dr. GRPO's settings and the answer checker, the same for every run |
 | `examples/agn/score.py` | The answer checker, which gives the reward |
 | `examples/agn/run_agn.sh` | The launcher, with the settings of the paper's runs |
 | `examples/agn/matched_cut.py` | The matched cut's schedule: builds it from the AGN run's log, and checks the factors the run applied |
 | `tests/trainer/ppo/test_agn_on_cpu.py` | Tests of `agn.py` |
 | `tests/trainer/ppo/test_matched_cut_on_cpu.py` | Tests of the matched cut's schedule (`agn.py` and `matched_cut.py`) |
+| `tests/trainer/ppo/test_agn_two_round_on_cpu.py` | Tests of the two-round sampler's plan, update and units (`agn.py`) |
+| `tests/trainer/ppo/test_refnorm_adamw_on_cpu.py` | Tests of `LrMultAdamW` (needs torch) |
 | `README.md` | Changed: a note at the top that points here |
 
 Nothing changes unless AGN's environment variables are set (the launcher sets them).
@@ -35,7 +37,8 @@ answers the base algorithm samples per prompt, P = 64 the prompts per update and
    unchanged up to and including τ, and AGN acts from τ + 1.
 2. **The answer reallocation.** A prompt's first s = 4 answers are its screen. A prompt whose screen answers are all right or
    all wrong is decided and gets no more answers. The undecided prompts share the rest of the budget B evenly, so an
-   undecided prompt q has G_q answers.
+   undecided prompt q has G_q = G + ⌊(G - s)|D|/|U|⌋ answers, with D and U the decided and undecided prompts
+   (Equation (10) of the paper, Σ_q G_q ≤ B).
    - Dr. GRPO and DAPO: q's advantages are computed over its G_q answers and multiplied by (G - 1)/(G_q - 1). A decided
      prompt's advantages are 0. DAPO keeps its per-group standard-deviation normalization, clip-higher, its token-level loss
      and its overlong penalty. The reallocation replaces its dynamic sampling, and a screen answer counts as right when its
@@ -46,17 +49,46 @@ answers the base algorithm samples per prompt, P = 64 the prompts per update and
 3. **The second-moment correction.** AdamW divides its step by the square root of its second-moment estimate, which follows
    the noise of the gradient. AGN lowers that noise, so without a correction the step would grow. On every batch the trainer
    computes S^AGN, the sum of squared advantages of AGN's update, and S^base, the same sum for the update the base
-   algorithm would make on the same prompts. It multiplies the step's learning rate by sqrt(EMA(S^AGN) / EMA(S^base)), with
-   EMAs of AdamW's β2 (0.999). AGN draws only the screen of a decided prompt, so S^base is estimated from the screen answers,
+   algorithm would make on the same prompts. Their EMAs E^AGN and E^base use AdamW's β2 (0.999). AdamW's step then uses the
+   second moment v̂ E^base / E^AGN in place of v̂, with AdamW's ε and weight decay as in the base algorithm (the step of the
+   paper's algorithms; the emulated sampler multiplies the learning rate by sqrt(E^AGN / E^base) instead, see below).
+   AGN draws only the screen of a decided prompt, so S^base is estimated from the screen answers,
    which every prompt has. Under Dr. GRPO it is (G - 1)/(s - 1) times the screens' sum of squared centred rewards: s answers
    of a prompt with pass rate p have an expected sum of (s - 1) p (1 - p), and the base algorithm's G answers
    (G - 1) p (1 - p). Under PPO, whose advantages have no group mean, it is G/s times the screens' sum, each row's sum running
    over its tokens. Under DAPO it is the sum of the batch DAPO itself trains on, P groups with mixed rewards of G - 1 each, a
-   constant. Before the switch both EMAs take the base algorithm's own sum, so the factor is 1.
+   constant. Before the switch both EMAs take the base algorithm's own sum, and the step is the base algorithm's. (Under
+   DAPO with the two-round sampler, E^base takes the constant before the switch too, as Algorithm 3 states.)
 
-## How the runs emulate AGN's sampler
+## The two-round sampler (the default, `SAMPLER=two_round`)
 
-A sampler that stops a decided prompt at its screen needs a second round of generation within a step. The runs emulate it:
+From the step after the switch, each update draws its answers in two rounds from the same weights, as Algorithms 1 to 3 of
+the paper state.
+
+- **First round.** Every prompt of the update gets s = 4 answers (sessions 0 to 3). The rewards are computed during
+  generation, and the screen judges each prompt by them.
+- **Second round.** Each undecided prompt gets G_q - 4 more answers (sessions 4 to G_q - 1). The vLLM servers sleep only
+  after the second round, so both rounds use the weights of the same update.
+- **The batch** holds the answers of both rounds and nothing else, at most B = 512 per update (verl pads it to 512 rows
+  with empty rows, which carry no loss). `rollout.n` stays 8, so the actor's loss divides by PG = 512 under
+  Dr. GRPO and PPO. PPO's critic trains on every answer drawn, in one mini-batch, and its loss divides by their number.
+  DAPO's token-mean loss divides by G/s times the screens' tokens.
+- **PPO's advantages** are whitened with the mean and the variance of the screens' tokens.
+- **The sums** are the algorithms' own. The factor file says `units=1`. A base stage of the emulated sampler (or of an
+  earlier release) can be continued with the two-round sampler: the trainer converts its EMAs, which are (32/8)² = 16 times
+  larger, when it reads them.
+- **Requirements**, checked at every update: verl's sync trainer with one optimizer step per update
+  (`ppo_mini_batch_size` = `train_batch_size` for the actor and PPO's critic, and `ppo_epochs=1`), rewards computed
+  during generation (a rule-based reward), and no group filtering after the switch (`run_agn.sh` turns DAPO's off there).
+
+The log line `[agn] two-round sampler, step ...` reports the first update's rounds, and `continual/ag_second_round`,
+`continual/ag_answers`, `continual/ag_failed` and `continual/ag_short` count the second round's answers, the answers of the
+update, the prompts whose first round failed and the undecided prompts that got fewer answers than G_q because a generation
+failed. A prompt whose first round failed gets no second round and no gradient.
+
+## The emulated sampler (`SAMPLER=emulated`)
+
+The earlier releases and the paper's runs emulated the two-round sampler with one round of generation:
 
 - After the switch every prompt has 32 answers sampled (`rollout.n=32`), and the update uses only the answers AGN would have
   drawn. A prompt's answers are taken in a random order drawn from the step and the prompt. Its first 4 are its screen, and
@@ -72,6 +104,11 @@ A sampler that stops a decided prompt at its screen needs a second round of gene
   (logged: `ag_whiten_mean`, `ag_whiten_std`, and `ag_whiten_std_over_all`, its ratio to the standard deviation over all 32).
   Each row's energy for the two sums runs over the row's own tokens.
 - G_q is at most 32, the answers a prompt has.
+- The r = (G - s)|D| mod |U| answers that the floor of G_q leaves go one each to the first r undecided prompts in batch
+  order, so Σ_q G_q = B. The two-round sampler leaves them unused, as Equation (10) states.
+- The step multiplies AdamW's learning rate by f = sqrt(E^AGN / E^base). This is the algorithms' step with ε replaced by
+  ε/f and the weight decay multiplied by f. Without ε and the decay the two steps are the same.
+- The sums carry the factor (32/8)² of the weights. A factor file without `units=` holds sums in these units.
 - AGN's update and the second-moment correction use only answers that a sampler stopping at the screen would draw. (The
   logged diagnostics `ag_a_live` and `ag_false_stops` look at the first 8 answers of the decided prompts too.)
 - Before the switch every algorithm runs with its own 8 answers per prompt until the detector fires, so the detector reads
@@ -102,10 +139,12 @@ MODEL=... TRAIN=... VAL=... OUT=runs/ppo_s0 ALGO=ppo SEED=0 NGPU=2 STAGE=base ba
 MODEL=... TRAIN=... VAL=... OUT=runs/ppo_s0 ALGO=ppo SEED=0 NGPU=2 STAGE=agn  bash examples/agn/run_agn.sh  # τ + 1 to 300
 ```
 
-`STAGE=base` stops at the detector's fire step τ for every algorithm. The paper compares AGN with the unchanged run from the
-same switch step. For that comparison, copy the folder after the base stage and continue the copy with `STAGE=plain`: the
-base algorithm runs on unchanged from τ + 1 with its own 8 answers per prompt. In a new folder, `STAGE=plain` runs the base
-algorithm alone from step 1.
+`STAGE=base` stops at the detector's fire step τ for every algorithm. AGN runs with the two-round sampler. Add
+`SAMPLER=emulated` to every line for the emulated sampler. A folder keeps its sampler, except that the stage after a base
+stage may use the other one: the base stage is the base algorithm under both, and the file `sampler` in the folder records
+the choice. The paper compares AGN with the unchanged run from the same switch step. For that comparison, copy the folder
+after the base stage and continue the copy with `STAGE=plain`: the base algorithm runs on unchanged from τ + 1 with its own
+8 answers per prompt. In a new folder, `STAGE=plain` runs the base algorithm alone from step 1.
 
 The runs use a learning rate of 3e-6 (PPO's critic 1e-5), 64 prompts per update, one optimizer step per update, 300 steps,
 answers of at most 2,048 tokens and no KL term. Validation samples 32 answers per question every 20 steps (`TEST_FREQ`). A run
@@ -116,9 +155,11 @@ stage stops at step 2 and the AGN stage runs steps 3 to 5. Use a new `OUT` for i
 way, on a copy made after the base stage.
 
 **What to look for in the log.** Lines starting with `[agn]` report the detector (`GRPO_AG_TRIGGER fired at step ...`), the
-first AGN update (decided and undecided prompts, G_q, answers used) and the factor. Metrics are logged under `continual/`:
-`ag_trigger_step`, `ag_decided`, `ag_live`, `ag_g_live_mean`, `ag_budget_used`, `ag_lr_mult` (the factor),
-`ag_noise_var_ratio` (S^AGN / S^base of the update) and, under PPO, `ag_critic_rows`.
+first AGN update (decided and undecided prompts, G_q, answers used), the two rounds of the first update (`two-round
+sampler`) and the factor. Metrics are logged under `continual/`: `ag_trigger_step`, `ag_decided`, `ag_live`,
+`ag_g_live_mean`, `ag_budget_used`, `ag_lr_mult` (the factor sqrt(E^AGN / E^base)), `ag_noise_var_ratio`
+(S^AGN / S^base of the update), `ag_second_round` and `ag_answers` (the two-round sampler) and, under PPO,
+`ag_critic_rows`.
 
 ## The matched cut
 
@@ -155,7 +196,9 @@ In the log, the line `[agn] GRPO_MATCHED_CUT_SCHEDULE=...` reports the schedule 
 
 ## Notes
 - `tests/trainer/ppo/test_agn_on_cpu.py` tests `agn.py` (pytest, or `python tests/trainer/ppo/test_agn_on_cpu.py`).
-  `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way.
+  `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way, and
+  `tests/trainer/ppo/test_agn_two_round_on_cpu.py` the two-round sampler's functions.
+  `tests/trainer/ppo/test_refnorm_adamw_on_cpu.py` tests `LrMultAdamW` against torch's AdamW.
 
 ## Citation
 
