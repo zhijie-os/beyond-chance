@@ -1834,6 +1834,7 @@ class PPOTrainer(ABC):
     # ---- AGN: Algorithms 1 to 3 of "Beyond Chance" (verl/trainer/ppo/agn.py, examples/agn/README.md) ------------------------
     # The environment variables (examples/agn/run_agn.sh sets them):
     #   GRPO_AG_TRIGGER="entropy:frac=0.05,window=20,ema=0.1,warm=3"   the plateau detector, on every step
+    #                                    (",reward_share=<rho_R>": it also waits for the reward, agn.py's docstring)
     #   GRPO_AG_TRIGGER_FILE=<path>      the detector's state, written every step and read on a resume
     #   GRPO_AG_TRIGGER_STOP=1           stop after the fire step's checkpoint (the base stage)
     #   GRPO_AG_LR_MULT_FILE=<path>      the second-moment correction's factor and EMAs, read by refnorm_adamw.LrMultAdamW
@@ -1907,8 +1908,13 @@ class PPOTrainer(ABC):
         if h_tok is None and "old_log_probs" in data.batch and n_tok > 0:
             h_tok = float(-(data.batch["old_log_probs"].float() * rm_f).sum().item() / n_tok)
             h_src = "mc"
+        r_mean = None
+        if trig.uses_reward:
+            # the reward test: this step's mean reward over the update's answers (verl's padding rows left out)
+            r_all = data.batch["token_level_scores"].sum(dim=-1).float().cpu().numpy()
+            r_mean = float(r_all[npm].mean()) if npm.any() else float(r_all.mean())
         if h_tok is not None:
-            _, tinfo = trig.update(step, h_tok)
+            _, tinfo = trig.update(step, h_tok, r_mean)
             if trig_file:
                 os.makedirs(os.path.dirname(os.path.abspath(trig_file)), exist_ok=True)
                 tmp = trig_file + ".tmp"
@@ -1921,13 +1927,26 @@ class PPOTrainer(ABC):
             metrics["continual/trigger_window_share"] = tinfo["window_share"]
             metrics["continual/ag_trigger_fired"] = int(trig.fired)
             metrics["continual/ag_trigger_step"] = tinfo["fired_step"] if tinfo["fired_step"] is not None else -1
+            if trig.uses_reward and (not trig.fired or tinfo["fired_step"] == step):   # after the switch the reward is AGN's
+                metrics["continual/trigger_reward"] = r_mean
+                metrics["continual/trigger_reward_rise"] = tinfo["reward_rise"]
+                metrics["continual/trigger_reward_recent"] = tinfo["reward_recent"]
+                metrics["continual/trigger_entropy_step"] = tinfo["entropy_step"] if tinfo["entropy_step"] is not None else -1
+                if tinfo["entropy_step"] == step and not trig.fired:
+                    print(f"[agn] GRPO_AG_TRIGGER: the entropy test held at step {step}; the detector now waits for the reward "
+                          f"test (reward_share {trig.o['reward_share']:g})", flush=True)
             if not getattr(self, "_trig_logged", False):
                 print(f"[agn] GRPO_AG_TRIGGER={trig_spec}: step {step}, per-token entropy {h_tok:.4f} ({h_src}; {agg_mode}), "
                       f"h0 {tinfo['h0']:.4f}", flush=True)
                 self._trig_logged = True
             if trig.fired and not getattr(self, "_trig_fired_logged", False):
+                tail = ""
+                if trig.uses_reward and tinfo["reward_rise"] == tinfo["reward_rise"]:
+                    tail = (f"; the entropy test held from step {tinfo['entropy_step']}, and the reward rose "
+                            f"{tinfo['reward_recent']:.4f} over the last half of the steps against {tinfo['reward_rise']:.4f} "
+                            f"so far")
                 print(f"[agn] GRPO_AG_TRIGGER fired at step {tinfo['fired_step']}: entropy ema {tinfo['ema']:.4f} of h0 "
-                      f"{tinfo['h0']:.4f} (used {tinfo['consumed']:.4f}; last window {tinfo['window_share']:.3f} of it)",
+                      f"{tinfo['h0']:.4f} (used {tinfo['consumed']:.4f}; last window {tinfo['window_share']:.3f} of it){tail}",
                       flush=True)
                 self._trig_fired_logged = True
         else:
@@ -2139,6 +2158,8 @@ class PPOTrainer(ABC):
                 trig.fired_step = None
             if trig.last_step is not None and trig.last_step > step - 1:
                 trig.last_step = step - 1
+            if trig.uses_reward:
+                trig.drop_after(step - 1)     # tau_H and the rewards after the checkpoint are forgotten
         self._ag_trigger = trig
         return trig
 

@@ -23,6 +23,13 @@ budget of answers per update.
    it and at which h_{t - window} - h_t < frac (h_0 - h_t): the last window used less than `frac` of the entropy used so
    far. It stays fired. The base algorithm runs unchanged up to and including the fire step, and AGN acts from the next step.
 
+   The reward test (option reward_share = rho_R > 0). R_t is the mean reward of the update's answers and R_0 the mean of its
+   first `warm` values. The entropy test above then only marks the step tau_H at which it first holds (entropy_step). From
+   tau_H on, the detector fires at the first step t at which Delta_t < rho_R D_t, where D_t = mean(R over steps t/2+1 .. t)
+   - R_0 is the reward's rise so far and Delta_t = mean(R over steps t/2+1 .. t) - mean(R over steps t/4+1 .. t/2) its rise
+   over the last half of the steps (t/2 and t/4 rounded down): the last half of the steps so far raised the reward by less
+   than rho_R of its rise so far. With reward_share = 0 (the default) the detector is the entropy test alone.
+
 2. The answer reallocation. A prompt's first `screen` answers are its screen. A prompt whose screen answers are all right
    or all wrong is decided and stops at `screen` answers. The undecided prompts share the rest of the budget evenly, so an
    undecided prompt q has G_q answers. Under Dr. GRPO and DAPO the advantages of q are computed over its G_q answers and
@@ -672,13 +679,14 @@ def ema_units_factor(file_units, run_units):
     return (float(run_units) / float(file_units)) ** 2
 
 
-TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0}
+TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "reward_share": 0.0}
 
 
 def parse_trigger(spec, defaults=None):
     """'entropy' or 'entropy:frac=0.05,window=20,ema=0.1,warm=3' -> dict over `defaults` (TRIGGER_DEFAULTS if None; window,
     warm and force are ints). Another kind or an unknown key is refused. force=N is for tests only: the detector fires at step
-    N whatever the entropy, so a short run reaches the switch."""
+    N whatever the entropy, so a short run reaches the switch. reward_share=rho_R > 0 adds the reward test (the module's
+    docstring); 0, the default, leaves the entropy test alone."""
     kind, _, rest = (spec or "").strip().partition(":")
     if kind != "entropy":
         raise ValueError(f"trigger must be 'entropy[:k=v,...]', got {spec!r}")
@@ -692,7 +700,8 @@ def parse_trigger(spec, defaults=None):
         out[k] = float(v)
     for k in ("window", "warm", "force"):
         out[k] = int(out[k])
-    if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0):
+    if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0
+            and 0 <= out["reward_share"] < 1):
         raise ValueError(f"bad trigger options {out}")
     return out
 
@@ -700,7 +709,9 @@ def parse_trigger(spec, defaults=None):
 class EntropyTrigger:
     """The plateau detector. update(step, h) with this step's per-token entropy returns (fired, info). Steps are consecutive (one
     call per trainer step); a step not later than the last one is ignored (the current state is returned). to_text and
-    from_text carry the state across a resume (the trainer keeps it in GRPO_AG_TRIGGER_FILE)."""
+    from_text carry the state across a resume (the trainer keeps it in GRPO_AG_TRIGGER_FILE). With reward_share > 0 the call
+    is update(step, h, r) with this step's mean reward r, and the detector fires at the first step from tau_H on at which the
+    reward test holds (the module's docstring). The rewards are kept from step 1 to the fire step."""
 
     def __init__(self, opts):
         self.o = dict(opts)
@@ -711,15 +722,44 @@ class EntropyTrigger:
         self.fired_step = None
         self.last_step = None
         self.last_info = {}
+        self.entropy_step = None     # tau_H, the first step at which the entropy test held (reward test only)
+        self.r_first = []            # the first `warm` rewards; R_0 = their mean (reward test only)
+        self.r0 = None
+        self.rewards = []            # (step, R_t) from step 1 to the fire step (reward test only)
 
     @property
     def fired(self):
         return self.fired_step is not None
 
-    def update(self, step, h):
+    @property
+    def uses_reward(self):
+        return float(self.o.get("reward_share", 0.0)) > 0.0
+
+    def reward_test(self, t):
+        """(D_t, Delta_t) of the reward test at step t from the rewards kept, or (nan, nan) while a block is empty."""
+        a, b = t // 4, t // 2
+        last = [v for s, v in self.rewards if b < s <= t]
+        prev = [v for s, v in self.rewards if a < s <= b]
+        if not last or not prev or self.r0 is None:
+            return float("nan"), float("nan")
+        m_last = float(np.mean(last))
+        return m_last - self.r0, m_last - float(np.mean(prev))
+
+    def drop_after(self, last):
+        """A resume from a checkpoint at step `last`: the reward test forgets what came after it (tau_H and the rewards). The
+        trainer clears the firing itself."""
+        if self.entropy_step is not None and self.entropy_step > last:
+            self.entropy_step = None
+        self.rewards = [(s, v) for s, v in self.rewards if s <= last]
+        self.r_first = [v for _, v in self.rewards[: self.o["warm"]]]
+        self.r0 = float(np.mean(self.r_first)) if self.r_first else None
+
+    def update(self, step, h, r=None):
         step, h = int(step), float(h)
         if self.last_step is not None and step <= self.last_step:
             return self.fired, dict(self.last_info)
+        if self.uses_reward and r is None:
+            raise ValueError("EntropyTrigger: reward_share > 0 needs the step's mean reward, update(step, h, r)")
         self.last_step = step
         if len(self.first) < self.o["warm"]:
             self.first.append(h)
@@ -732,17 +772,41 @@ class EntropyTrigger:
         consumed = self.h0 - self.ema
         drop = self.hist[0][1] - self.ema if len(self.hist) == w + 1 else float("nan")
         share = drop / consumed if (consumed > 0 and drop == drop) else float("nan")
-        if self.fired_step is None and drop == drop and drop < self.o["frac"] * consumed:
-            self.fired_step = step
+        entropy_ok = drop == drop and drop < self.o["frac"] * consumed
+        if not self.uses_reward:
+            if self.fired_step is None and entropy_ok:
+                self.fired_step = step
+        else:
+            r = float(r)
+            if self.fired_step is None:
+                self.rewards.append((step, r))
+                if len(self.r_first) < self.o["warm"]:
+                    self.r_first.append(r)
+                    self.r0 = float(np.mean(self.r_first))
+            if self.entropy_step is None and entropy_ok:
+                self.entropy_step = step
+            rise, recent = self.reward_test(step) if self.fired_step is None else (float("nan"), float("nan"))
+            if self.fired_step is None and self.entropy_step is not None and recent == recent and rise == rise \
+                    and recent < self.o["reward_share"] * rise:
+                self.fired_step = step
         if self.fired_step is None and self.o.get("force", 0) and step >= self.o["force"]:
             self.fired_step = step          # forced (tests only)
         self.last_info = {"h": h, "ema": self.ema, "h0": self.h0, "consumed": consumed, "window_drop": drop,
                           "window_share": share, "fired_step": self.fired_step}
+        if self.uses_reward:
+            self.last_info.update({"reward": r, "r0": self.r0, "reward_rise": rise, "reward_recent": recent,
+                                   "entropy_step": self.entropy_step})
         return self.fired, dict(self.last_info)
 
     def to_text(self):
-        return json.dumps({"opts": self.o, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
-                           "fired_step": self.fired_step, "last_step": self.last_step})
+        opts = dict(self.o)
+        if not self.uses_reward:
+            opts.pop("reward_share", None)       # without the reward test the file is the entropy test's, as before
+        d = {"opts": opts, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
+             "fired_step": self.fired_step, "last_step": self.last_step}
+        if self.uses_reward:
+            d.update({"entropy_step": self.entropy_step, "r_first": self.r_first, "r0": self.r0, "rewards": self.rewards})
+        return json.dumps(d)
 
     @classmethod
     def from_text(cls, text, opts=None):
@@ -751,6 +815,14 @@ class EntropyTrigger:
         t.first, t.h0, t.ema = list(d["first"]), d["h0"], d["ema"]
         t.hist = [(int(s), float(e)) for s, e in d["hist"]]
         t.fired_step, t.last_step = d["fired_step"], d["last_step"]
+        if t.uses_reward:
+            if "rewards" not in d:
+                if t.last_step is not None and t.fired_step is None:
+                    raise ValueError("EntropyTrigger: the state file holds no rewards, and the reward test needs them from "
+                                     "step 1 (the file was written without reward_share)")
+            else:
+                t.entropy_step, t.r_first, t.r0 = d["entropy_step"], list(d["r_first"]), d["r0"]
+                t.rewards = [(int(s), float(v)) for s, v in d["rewards"]]
         return t
 
 

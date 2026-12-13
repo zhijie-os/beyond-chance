@@ -24,8 +24,10 @@
 # of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
-# this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2). OUT must not contain spaces, commas or braces
-# (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default python3).
+# this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2), TRIGGER_REWARD_SHARE (the detector also waits for the
+# reward: the share rho_R of its reward test, verl/trainer/ppo/agn.py; unset, the entropy test alone). OUT must not contain
+# spaces, commas or braces (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is
+# installed in (default python3).
 # A run that stops early continues from its last save when the same line is run again.
 set -euo pipefail
 
@@ -116,7 +118,7 @@ fi
 if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
 echo "$SAMPLER" > "$SMARK"
 
-TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}"
+TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}${TRIGGER_REWARD_SHARE:+,reward_share=$TRIGGER_REWARD_SHARE}"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
       GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
