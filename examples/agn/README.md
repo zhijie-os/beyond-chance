@@ -33,8 +33,10 @@ answers the base algorithm samples per prompt, P = 64 the prompts per update and
 
 1. **The plateau detector** sets the switch step τ. H_t is the per-token entropy of the update's batch and h_t its EMA with
    weight 0.1. h_0 is the mean of the first three values of H_t. τ is the first step t > 20 with
-   h_{t-20} - h_t < 0.05 (h_0 - h_t): the last 20 steps used less than 5 % of the entropy used so far. The base algorithm runs
-   unchanged up to and including τ, and AGN acts from τ + 1.
+   h_{t-20} - h_t < 0.05 (h_0 - h_t) and h_{⌊t/2⌋} - h_t < ζ (h_0 - h_t), ζ = √0.05 / (1 + √0.05) ≈ 0.183: the last 20 steps
+   used less than 5 % of the entropy used so far, and the last half of the steps less than ζ of it. The base algorithm runs
+   unchanged up to and including τ, and AGN acts from τ + 1. With `TRIGGER_HALF=0` the detector is the first test alone, as
+   in the paper's first version (`verl/trainer/ppo/agn.py` gives the reason for ζ).
 2. **The answer reallocation.** A prompt's first s = 4 answers are its screen. A prompt whose screen answers are all right or
    all wrong is decided and gets no more answers. The undecided prompts share the rest of the budget B evenly, so an
    undecided prompt q has G_q = G + ⌊(G - s)|D|/|U|⌋ answers, with D and U the decided and undecided prompts

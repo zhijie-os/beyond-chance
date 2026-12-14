@@ -1834,6 +1834,7 @@ class PPOTrainer(ABC):
     # ---- AGN: Algorithms 1 to 3 of "Beyond Chance" (verl/trainer/ppo/agn.py, examples/agn/README.md) ------------------------
     # The environment variables (examples/agn/run_agn.sh sets them):
     #   GRPO_AG_TRIGGER="entropy:frac=0.05,window=20,ema=0.1,warm=3"   the plateau detector, on every step
+    #                                    (",half=1": the window test and the half-window test at the same step, agn.py)
     #   GRPO_AG_TRIGGER_FILE=<path>      the detector's state, written every step and read on a resume
     #   GRPO_AG_TRIGGER_STOP=1           stop after the fire step's checkpoint (the base stage)
     #   GRPO_AG_LR_MULT_FILE=<path>      the second-moment correction's factor and EMAs, read by refnorm_adamw.LrMultAdamW
@@ -1919,6 +1920,8 @@ class PPOTrainer(ABC):
             metrics["continual/trigger_ema"] = tinfo["ema"]
             metrics["continual/trigger_consumed"] = tinfo["consumed"]
             metrics["continual/trigger_window_share"] = tinfo["window_share"]
+            if trig.uses_half:
+                metrics["continual/trigger_half_share"] = tinfo["half_share"]
             metrics["continual/ag_trigger_fired"] = int(trig.fired)
             metrics["continual/ag_trigger_step"] = tinfo["fired_step"] if tinfo["fired_step"] is not None else -1
             if not getattr(self, "_trig_logged", False):
@@ -1926,8 +1929,11 @@ class PPOTrainer(ABC):
                       f"h0 {tinfo['h0']:.4f}", flush=True)
                 self._trig_logged = True
             if trig.fired and not getattr(self, "_trig_fired_logged", False):
+                tail = ""
+                if trig.uses_half:
+                    tail = f"; last half of the steps {tinfo['half_share']:.3f} of it, against {trig.zeta:.4f}"
                 print(f"[agn] GRPO_AG_TRIGGER fired at step {tinfo['fired_step']}: entropy ema {tinfo['ema']:.4f} of h0 "
-                      f"{tinfo['h0']:.4f} (used {tinfo['consumed']:.4f}; last window {tinfo['window_share']:.3f} of it)",
+                      f"{tinfo['h0']:.4f} (used {tinfo['consumed']:.4f}; last window {tinfo['window_share']:.3f} of it{tail})",
                       flush=True)
                 self._trig_fired_logged = True
         else:
@@ -2132,12 +2138,19 @@ class PPOTrainer(ABC):
             print(f"[agn] GRPO_AG_TRIGGER: resumed at step {step}; state continued from the file's step {trig.last_step} "
                   f"(fired at {trig.fired_step})", flush=True)
             # a resume from a checkpoint older than the file: the firing is undone so that it happens again at its own
-            # step (the EMA state is kept; it cannot be rolled back)
+            # step (the EMA state is kept; it cannot be rolled back). With the half-window test (half=1) the state keeps
+            # every step, and it is rolled back exactly to the checkpoint's step (agn.EntropyTrigger.roll_back)
             if trig.fired_step is not None and trig.fired_step >= step:
                 print(f"[agn] GRPO_AG_TRIGGER: the file's firing at step {trig.fired_step} is after the resumed step "
                       f"{step - 1}: cleared, the detector decides again", flush=True)
-                trig.fired_step = None
-            if trig.last_step is not None and trig.last_step > step - 1:
+                if not trig.uses_half:
+                    trig.fired_step = None
+            if trig.uses_half:
+                if trig.last_step is not None and trig.last_step > step - 1:
+                    print(f"[agn] GRPO_AG_TRIGGER: the file's state is rolled back from its step {trig.last_step} to step "
+                          f"{step - 1}", flush=True)
+                trig.roll_back(step - 1)
+            elif trig.last_step is not None and trig.last_step > step - 1:
                 trig.last_step = step - 1
         self._ag_trigger = trig
         return trig

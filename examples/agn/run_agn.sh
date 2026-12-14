@@ -24,8 +24,12 @@
 # of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
-# this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2). OUT must not contain spaces, commas or braces
-# (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default python3).
+# this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2), TRIGGER_HALF (1, the default on this branch: the window
+# test and the half-window test must hold at the same step, verl/trainer/ppo/agn.py; 0: the window test alone, the detector
+# of the paper's first version; a folder keeps its detector, written in OUT/detector). OUT must not contain spaces, commas or
+# braces (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default
+# python3). EXTRA_OVERRIDES (optional): Hydra overrides, separated by spaces, placed after all of the settings below, e.g.
+# memory settings for other GPUs; unset, the settings are the paper's.
 # A run that stops early continues from its last save when the same line is run again.
 set -euo pipefail
 
@@ -44,6 +48,8 @@ G=8                      # answers per prompt of the base algorithm
 N_AGN=32                 # answers sampled per prompt when AGN's sampler is emulated
 SAMPLER=${SAMPLER:-two_round}
 case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
+TRIGGER_HALF=${TRIGGER_HALF:-1}
+case "$TRIGGER_HALF" in 0|1) ;; *) echo "TRIGGER_HALF must be 0 or 1"; exit 1 ;; esac
 case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
@@ -91,6 +97,14 @@ if [ -n "$PREV_SAMPLER" ] && [ "$PREV_SAMPLER" != "$SAMPLER" ]; then
     echo "ERROR: $OUT holds a run of the $PREV_SAMPLER sampler; it cannot continue with SAMPLER=$SAMPLER"; exit 1
   fi
 fi
+# the folder's detector: a run keeps it. A folder of an earlier release has a stage file and no detector file: the window
+# test alone
+DMARK=$OUT/detector
+PREV_DETECTOR=$(cat "$DMARK" 2>/dev/null || true)
+[ -n "$PREV_DETECTOR" ] || [ ! -f "$MARK" ] || PREV_DETECTOR=half=0
+if [ -n "$PREV_DETECTOR" ] && [ "$PREV_DETECTOR" != "half=$TRIGGER_HALF" ]; then
+  echo "ERROR: $OUT holds a run whose detector is $PREV_DETECTOR; it cannot continue with TRIGGER_HALF=$TRIGGER_HALF"; exit 1
+fi
 fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "${1:-$CK}/ag_trigger.json" 2>/dev/null || true; }
 if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
   T=$(fired_step); latest=$(cat "$CK/latest_checkpointed_iteration.txt" 2>/dev/null || echo "")
@@ -115,8 +129,9 @@ if [ "$STAGE" = matched ]; then
 fi
 if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
 echo "$SAMPLER" > "$SMARK"
+echo "half=$TRIGGER_HALF" > "$DMARK"
 
-TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}"
+TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE},half=$TRIGGER_HALF"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
       GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
@@ -179,6 +194,8 @@ else
 fi
 echo "=== $RUN: $ALGO, stage $STAGE, $ANSWERS, sampler $SAMPLER, seed $SEED, lr $LR, $BATCH prompts per update, $STEPS steps"
 env | grep -E '^GRPO_' | sort | sed 's/^/    /' || true
+read -r -a USER_OVERRIDES <<< "${EXTRA_OVERRIDES:-}"
+[ ${#USER_OVERRIDES[@]} -eq 0 ] || echo "    EXTRA_OVERRIDES: ${USER_OVERRIDES[*]}"
 "${PYTHON:-python3}" -m verl.trainer.main_ppo \
     data.train_files="$TRAIN" \
     data.val_files="$VAL" \
@@ -223,6 +240,7 @@ env | grep -E '^GRPO_' | sort | sed 's/^/    /' || true
     trainer.experiment_name="$RUN" \
     "${GRPO_V1_OVERRIDES[@]}" \
     "${EXTRA[@]}" \
+    ${USER_OVERRIDES[@]+"${USER_OVERRIDES[@]}"} \
   2>&1 | tee -a "$OUT/train.log"
 
 latest=$(cat "$CK/latest_checkpointed_iteration.txt" 2>/dev/null || echo 0)

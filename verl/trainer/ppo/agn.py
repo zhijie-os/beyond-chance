@@ -23,6 +23,15 @@ budget of answers per update.
    it and at which h_{t - window} - h_t < frac (h_0 - h_t): the last window used less than `frac` of the entropy used so
    far. It stays fired. The base algorithm runs unchanged up to and including the fire step, and AGN acts from the next step.
 
+   The half-window test (option half=1; examples/agn/run_agn.sh sets it on this branch). The detector then fires at the
+   first step t with `window` steps before it at which h_{t - window} - h_t < frac (h_0 - h_t) and also
+   h_{floor(t/2)} - h_t < zeta (h_0 - h_t) hold: the last half of the steps so far used less than zeta of the entropy used so
+   far. zeta = sqrt(frac) / (1 + sqrt(frac)), 0.1827 for frac = 0.05, follows from frac and is not an option. On an
+   exponential fall h_t = h_inf + (h_0 - h_inf) e^{-t/tau}, (h_{t/2} - h_t) / (h_0 - h_t) = x / (1 + x) with
+   x = e^{-t/(2 tau)}. This equals zeta when e^{-t/tau} = frac, that is when a share 1 - frac of the fall is done, whatever
+   tau. The detector then keeps every step's entropy and EMA, so that a resume from an older checkpoint rolls its state back
+   exactly (EntropyTrigger.roll_back). With half=0 (parse_trigger's default) the detector is the window test alone, as before.
+
 2. The answer reallocation. A prompt's first `screen` answers are its screen. A prompt whose screen answers are all right
    or all wrong is decided and stops at `screen` answers. The undecided prompts share the rest of the budget evenly, so an
    undecided prompt q has G_q answers. Under Dr. GRPO and DAPO the advantages of q are computed over its G_q answers and
@@ -672,13 +681,14 @@ def ema_units_factor(file_units, run_units):
     return (float(run_units) / float(file_units)) ** 2
 
 
-TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0}
+TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "half": 0}
 
 
 def parse_trigger(spec, defaults=None):
     """'entropy' or 'entropy:frac=0.05,window=20,ema=0.1,warm=3' -> dict over `defaults` (TRIGGER_DEFAULTS if None; window,
     warm and force are ints). Another kind or an unknown key is refused. force=N is for tests only: the detector fires at step
-    N whatever the entropy, so a short run reaches the switch."""
+    N whatever the entropy, so a short run reaches the switch. half=1 adds the half-window test (the module's docstring); 0,
+    the default, leaves the window test alone."""
     kind, _, rest = (spec or "").strip().partition(":")
     if kind != "entropy":
         raise ValueError(f"trigger must be 'entropy[:k=v,...]', got {spec!r}")
@@ -692,6 +702,9 @@ def parse_trigger(spec, defaults=None):
         out[k] = float(v)
     for k in ("window", "warm", "force"):
         out[k] = int(out[k])
+    if out["half"] not in (0, 1):
+        raise ValueError(f"trigger option half must be 0 or 1, got {out['half']!r}")
+    out["half"] = int(out["half"])
     if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0):
         raise ValueError(f"bad trigger options {out}")
     return out
@@ -700,7 +713,9 @@ def parse_trigger(spec, defaults=None):
 class EntropyTrigger:
     """The plateau detector. update(step, h) with this step's per-token entropy returns (fired, info). Steps are consecutive (one
     call per trainer step); a step not later than the last one is ignored (the current state is returned). to_text and
-    from_text carry the state across a resume (the trainer keeps it in GRPO_AG_TRIGGER_FILE)."""
+    from_text carry the state across a resume (the trainer keeps it in GRPO_AG_TRIGGER_FILE). With half=1 the window test and
+    the half-window test must hold at the same step (the module's docstring), and the state keeps (step, H_t, h_t) of every
+    step (series), so that roll_back can return it exactly to an older step."""
 
     def __init__(self, opts):
         self.o = dict(opts)
@@ -711,10 +726,50 @@ class EntropyTrigger:
         self.fired_step = None
         self.last_step = None
         self.last_info = {}
+        self.series = []         # (step, H_t, h_t) of every step (half-window test only)
 
     @property
     def fired(self):
         return self.fired_step is not None
+
+    @property
+    def uses_half(self):
+        return int(self.o.get("half", 0)) == 1
+
+    @property
+    def zeta(self):
+        """The half-window test's share, sqrt(frac) / (1 + sqrt(frac)) (the module's docstring)."""
+        r = float(np.sqrt(self.o["frac"]))
+        return r / (1.0 + r)
+
+    def ema_at(self, step):
+        """h at `step` from the series, or None if the series has no such step (half-window test only)."""
+        for s, _, e in reversed(self.series):
+            if s == step:
+                return e
+            if s < step:
+                break
+        return None
+
+    def roll_back(self, last):
+        """A resume from the checkpoint of step `last` (half-window test only): the state becomes the one it had after step
+        `last`, rebuilt from the series. A firing after `last` is cleared, so the detector decides again."""
+        if not self.uses_half:
+            raise ValueError("EntropyTrigger.roll_back needs half=1, whose state keeps every step")
+        last = int(last)
+        if self.last_step is None or self.last_step <= last:
+            return
+        kept = [r for r in self.series if r[0] <= last]
+        w = self.o["window"]
+        self.series = kept
+        self.first = [h for _, h, _ in kept[: self.o["warm"]]]
+        self.h0 = float(np.mean(self.first)) if self.first else None
+        self.ema = kept[-1][2] if kept else None
+        self.hist = [(s, e) for s, _, e in kept[-(w + 1):]]
+        self.last_step = last if kept else None
+        if self.fired_step is not None and self.fired_step > last:
+            self.fired_step = None
+        self.last_info = {}
 
     def update(self, step, h):
         step, h = int(step), float(h)
@@ -732,17 +787,33 @@ class EntropyTrigger:
         consumed = self.h0 - self.ema
         drop = self.hist[0][1] - self.ema if len(self.hist) == w + 1 else float("nan")
         share = drop / consumed if (consumed > 0 and drop == drop) else float("nan")
-        if self.fired_step is None and drop == drop and drop < self.o["frac"] * consumed:
+        ok = drop == drop and drop < self.o["frac"] * consumed
+        if self.uses_half:
+            # the half-window test: the EMA at step floor(t/2) against the EMA now, at the same step as the window test
+            self.series.append((step, h, self.ema))
+            e_half = self.ema_at(step // 2)
+            half_drop = e_half - self.ema if e_half is not None else float("nan")
+            half_share = half_drop / consumed if (consumed > 0 and half_drop == half_drop) else float("nan")
+            ok = ok and half_drop == half_drop and half_drop < self.zeta * consumed
+        if self.fired_step is None and ok:
             self.fired_step = step
         if self.fired_step is None and self.o.get("force", 0) and step >= self.o["force"]:
             self.fired_step = step          # forced (tests only)
         self.last_info = {"h": h, "ema": self.ema, "h0": self.h0, "consumed": consumed, "window_drop": drop,
                           "window_share": share, "fired_step": self.fired_step}
+        if self.uses_half:
+            self.last_info.update({"half_drop": half_drop, "half_share": half_share})
         return self.fired, dict(self.last_info)
 
     def to_text(self):
-        return json.dumps({"opts": self.o, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
-                           "fired_step": self.fired_step, "last_step": self.last_step})
+        opts = dict(self.o)
+        if not self.uses_half:
+            opts.pop("half", None)       # without the half-window test the file is the window test's, as before
+        d = {"opts": opts, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
+             "fired_step": self.fired_step, "last_step": self.last_step}
+        if self.uses_half:
+            d["series"] = self.series
+        return json.dumps(d)
 
     @classmethod
     def from_text(cls, text, opts=None):
@@ -751,6 +822,12 @@ class EntropyTrigger:
         t.first, t.h0, t.ema = list(d["first"]), d["h0"], d["ema"]
         t.hist = [(int(s), float(e)) for s, e in d["hist"]]
         t.fired_step, t.last_step = d["fired_step"], d["last_step"]
+        if t.uses_half:
+            if "series" in d:
+                t.series = [(int(s), float(h), float(e)) for s, h, e in d["series"]]
+            elif t.last_step is not None:
+                raise ValueError("EntropyTrigger: half=1 needs the entropy and EMA of every step, and this state file has "
+                                 "none (it was written without the half-window test). Continue such a run with half=0")
         return t
 
 
