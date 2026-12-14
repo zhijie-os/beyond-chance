@@ -26,7 +26,10 @@
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
 # this step whatever the entropy, e.g. STEPS=5 TRIGGER_FORCE=2), TRIGGER_HALF (1, the default on this branch: the window
 # test and the half-window test must hold at the same step, verl/trainer/ppo/agn.py; 0: the window test alone, the detector
-# of the paper's first version; a folder keeps its detector, written in OUT/detector). OUT must not contain spaces, commas or
+# of the paper's first version; a folder keeps its detector, written in OUT/detector), TRIGGER_LR_SCALED (1: the LR-scaled
+# detector, whose window and smoothing are counted in learning rate spent: a window of 20 x 3e-6 / LR updates and an EMA
+# weight of 0.1 x LR / 3e-6, the same detector at LR=3e-6; it needs TRIGGER_HALF=1 and a constant LR; 0, the default: the
+# window of 20 updates and the weight 0.1 at every LR). OUT must not contain spaces, commas or
 # braces (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default
 # python3). EXTRA_OVERRIDES (optional): Hydra overrides, separated by spaces, placed after all of the settings below, e.g.
 # memory settings for other GPUs; unset, the settings are the paper's.
@@ -50,6 +53,13 @@ SAMPLER=${SAMPLER:-two_round}
 case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
 TRIGGER_HALF=${TRIGGER_HALF:-1}
 case "$TRIGGER_HALF" in 0|1) ;; *) echo "TRIGGER_HALF must be 0 or 1"; exit 1 ;; esac
+TRIGGER_LR_SCALED=${TRIGGER_LR_SCALED:-0}
+case "$TRIGGER_LR_SCALED" in 0|1) ;; *) echo "TRIGGER_LR_SCALED must be 0 or 1"; exit 1 ;; esac
+if [ "$TRIGGER_LR_SCALED" = 1 ] && [ "$TRIGGER_HALF" != 1 ]; then
+  echo "TRIGGER_LR_SCALED=1 is the window test and the half-window test at the same step: it needs TRIGGER_HALF=1"; exit 1
+fi
+DETECTOR="half=$TRIGGER_HALF"
+[ "$TRIGGER_LR_SCALED" = 0 ] || DETECTOR="$DETECTOR,lr_scaled=1"
 case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
@@ -98,12 +108,14 @@ if [ -n "$PREV_SAMPLER" ] && [ "$PREV_SAMPLER" != "$SAMPLER" ]; then
   fi
 fi
 # the folder's detector: a run keeps it. A folder of an earlier release has a stage file and no detector file: the window
-# test alone
+# test alone. The LR-scaled detector writes "half=1,lr_scaled=1"
 DMARK=$OUT/detector
 PREV_DETECTOR=$(cat "$DMARK" 2>/dev/null || true)
 [ -n "$PREV_DETECTOR" ] || [ ! -f "$MARK" ] || PREV_DETECTOR=half=0
-if [ -n "$PREV_DETECTOR" ] && [ "$PREV_DETECTOR" != "half=$TRIGGER_HALF" ]; then
-  echo "ERROR: $OUT holds a run whose detector is $PREV_DETECTOR; it cannot continue with TRIGGER_HALF=$TRIGGER_HALF"; exit 1
+if [ -n "$PREV_DETECTOR" ] && [ "$PREV_DETECTOR" != "$DETECTOR" ]; then
+  WITH="TRIGGER_HALF=$TRIGGER_HALF"
+  case "$PREV_DETECTOR$DETECTOR" in *lr_scaled*) WITH="$WITH and TRIGGER_LR_SCALED=$TRIGGER_LR_SCALED" ;; esac
+  echo "ERROR: $OUT holds a run whose detector is $PREV_DETECTOR; it cannot continue with $WITH"; exit 1
 fi
 fired_step() { python3 -c "import json,sys; d=json.load(open(sys.argv[1])); print(d['fired_step'] if d['fired_step'] is not None else '')" "${1:-$CK}/ag_trigger.json" 2>/dev/null || true; }
 if [ "$AFTER_BASE" = 1 ] && [ "$(cat "$MARK")" = "$ALGO:base" ]; then
@@ -129,9 +141,11 @@ if [ "$STAGE" = matched ]; then
 fi
 if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" > "$MARK"; else echo "$ALGO:$STAGE" > "$MARK"; fi
 echo "$SAMPLER" > "$SMARK"
-echo "half=$TRIGGER_HALF" > "$DMARK"
+echo "$DETECTOR" > "$DMARK"
 
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE},half=$TRIGGER_HALF"
+# the LR-scaled detector: window and ema above are the values at 3e-6, and the trainer checks lr against the optimizer's
+[ "$TRIGGER_LR_SCALED" = 0 ] || TRIG="$TRIG,lr=$LR,ref_lr=3e-6"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
       GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE

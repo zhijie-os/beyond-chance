@@ -37,6 +37,13 @@ answers the base algorithm samples per prompt, P = 64 the prompts per update and
    used less than 5 % of the entropy used so far, and the last half of the steps less than ζ of it. The base algorithm runs
    unchanged up to and including τ, and AGN acts from τ + 1. With `TRIGGER_HALF=0` the detector is the first test alone, as
    in the paper's first version (`verl/trainer/ppo/agn.py` gives the reason for ζ).
+
+   With `TRIGGER_LR_SCALED=1` the detector is LR-scaled: its window and its smoothing are counted in learning rate spent,
+   not in updates. At the learning rate η the window is round(20 × 3e-6 / η) updates and the EMA's weight 0.1 × η / 3e-6.
+   Only the products 20 × 3e-6 = 6e-5 and 3e-6 / 0.1 = 3e-5 enter. At η = 3e-6 this is the detector above, and at
+   η = 1e-6 the window is 60 updates and the weight 0.033. One update moves the weights by about η, so at a lower rate the
+   entropy takes more updates for the same fall, and a window of 20 updates sees less of it. The two tests and ζ do not
+   change. It needs a constant learning rate without warm-up (the trainer checks the optimizer's). It is off by default.
 2. **The answer reallocation.** A prompt's first s = 4 answers are its screen. A prompt whose screen answers are all right or
    all wrong is decided and gets no more answers. The undecided prompts share the rest of the budget B evenly, so an
    undecided prompt q has G_q = G + ⌊(G - s)|D|/|U|⌋ answers, with D and U the decided and undecided prompts
@@ -152,6 +159,10 @@ The runs use a learning rate of 3e-6 (PPO's critic 1e-5), 64 prompts per update,
 answers of at most 2,048 tokens and no KL term. Validation samples 32 answers per question every 20 steps (`TEST_FREQ`). A run
 that stops early continues from its last checkpoint when the same line is run again.
 
+**The LR-scaled detector.** Add `TRIGGER_LR_SCALED=1` to every line of a run, with its `LR`. The folder's file `detector`
+then reads `half=1,lr_scaled=1`, and the first `[agn] GRPO_AG_TRIGGER=...` line of the log gives the window and the weight
+in use. A folder keeps its detector.
+
 **A quick test.** `STEPS=5 TRIGGER_FORCE=2 TEST_FREQ=0` makes the detector fire at step 2 whatever the entropy, so the base
 stage stops at step 2 and the AGN stage runs steps 3 to 5. Use a new `OUT` for it. The matched cut can be tested the same
 way, on a copy made after the base stage.
@@ -201,6 +212,7 @@ In the log, the line `[agn] GRPO_MATCHED_CUT_SCHEDULE=...` reports the schedule 
   `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way, and
   `tests/trainer/ppo/test_agn_two_round_on_cpu.py` the two-round sampler's functions.
   `tests/trainer/ppo/test_refnorm_adamw_on_cpu.py` tests `LrMultAdamW` against torch's AdamW.
+  `tests/trainer/ppo/test_agn_lr_scaled_on_cpu.py` tests the LR-scaled detector.
 
 ## Citation
 

@@ -32,6 +32,16 @@ budget of answers per update.
    tau. The detector then keeps every step's entropy and EMA, so that a resume from an older checkpoint rolls its state back
    exactly (EntropyTrigger.roll_back). With half=0 (parse_trigger's default) the detector is the window test alone, as before.
 
+   The LR-scaled detector (options lr and ref_lr, with half=1; examples/agn/run_agn.sh TRIGGER_LR_SCALED=1). `window` and
+   `ema` are then the values at the learning rate ref_lr. A run at the constant learning rate lr uses s = ref_lr / lr, the
+   window round(window s) updates and the weight ema / s (trigger_window_and_weight): the window and the smoothing are
+   counted in learning rate spent, not in updates. Only the products window x ref_lr (6e-5 in the launcher) and
+   ref_lr / ema (3e-5) enter, and at lr = ref_lr the detector is the one above. The reason: one update moves the weights
+   by about lr, so at a third of the rate the entropy takes about three times as many updates for the same fall, and a
+   window of 20 updates sees a third of it. frac, zeta and the two tests do not change. The rate must be the optimizer's, on
+   a constant schedule without warm-up (check_trigger_rate, which the trainer calls). Without the two options the detector
+   is the one above, with the same state file.
+
 2. The answer reallocation. A prompt's first `screen` answers are its screen. A prompt whose screen answers are all right
    or all wrong is decided and stops at `screen` answers. The undecided prompts share the rest of the budget evenly, so an
    undecided prompt q has G_q answers. Under Dr. GRPO and DAPO the advantages of q are computed over its G_q answers and
@@ -681,14 +691,15 @@ def ema_units_factor(file_units, run_units):
     return (float(run_units) / float(file_units)) ** 2
 
 
-TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "half": 0}
+TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "half": 0, "lr": 0.0, "ref_lr": 0.0}
 
 
 def parse_trigger(spec, defaults=None):
     """'entropy' or 'entropy:frac=0.05,window=20,ema=0.1,warm=3' -> dict over `defaults` (TRIGGER_DEFAULTS if None; window,
     warm and force are ints). Another kind or an unknown key is refused. force=N is for tests only: the detector fires at step
     N whatever the entropy, so a short run reaches the switch. half=1 adds the half-window test (the module's docstring); 0,
-    the default, leaves the window test alone."""
+    the default, leaves the window test alone. lr=<this run's learning rate>,ref_lr=<the rate `window` and `ema` are stated
+    for> make the LR-scaled detector (the module's docstring): the two go together and need half=1."""
     kind, _, rest = (spec or "").strip().partition(":")
     if kind != "entropy":
         raise ValueError(f"trigger must be 'entropy[:k=v,...]', got {spec!r}")
@@ -707,7 +718,52 @@ def parse_trigger(spec, defaults=None):
     out["half"] = int(out["half"])
     if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0):
         raise ValueError(f"bad trigger options {out}")
+    lr, ref_lr = out.get("lr", 0.0), out.get("ref_lr", 0.0)
+    if not (np.isfinite(lr) and np.isfinite(ref_lr) and lr >= 0 and ref_lr >= 0) or (lr > 0) != (ref_lr > 0):
+        raise ValueError(f"trigger options lr and ref_lr go together, each a learning rate > 0, got lr={lr!r}, "
+                         f"ref_lr={ref_lr!r}")
+    if ref_lr > 0:
+        if out["half"] != 1:
+            raise ValueError("the LR-scaled detector (trigger options lr and ref_lr) is the window test and the half-window "
+                             "test at the same step: it needs half=1")
+        trigger_window_and_weight(out)          # refuses a rate at which the window or the weight leaves its range
     return out
+
+
+def trigger_window_and_weight(opts):
+    """The detector's window (in updates) and the weight of its EMA. Without ref_lr: the options' `window` and `ema`. With
+    ref_lr > 0 (the LR-scaled detector, the module's docstring): s = ref_lr / lr, the window round(window s) and the weight
+    ema / s, so that both are counted in learning rate spent. Raises ValueError when the window falls below 1 update or the
+    weight above 1 (a learning rate above ref_lr / ema)."""
+    window, weight = int(opts["window"]), float(opts["ema"])
+    ref_lr = float(opts.get("ref_lr", 0.0) or 0.0)
+    if ref_lr <= 0.0:
+        return window, weight
+    lr = float(opts.get("lr", 0.0) or 0.0)
+    if lr <= 0.0:
+        raise ValueError("the LR-scaled detector (ref_lr) needs lr, the run's learning rate")
+    s = ref_lr / lr
+    window_s, weight_s = int(round(window * s)), weight / s
+    if window_s < 1 or not (0.0 < weight_s <= 1.0):
+        raise ValueError(f"the LR-scaled detector: at lr={lr:g} (ref_lr={ref_lr:g}) the window would be {window_s} updates "
+                         f"and the weight {weight_s:g}; it needs a window of at least 1 update and a weight of at most 1")
+    return window_s, weight_s
+
+
+def check_trigger_rate(opts, optim_lr, scheduler="constant", warmup_steps=0, warmup_ratio=0.0):
+    """The LR-scaled detector counts its window and its smoothing in learning rate spent, at one constant rate: its lr must be
+    the optimizer's learning rate, on a constant schedule without warm-up. Raises ValueError otherwise. Does nothing without
+    ref_lr. The trainer calls it with the actor's optimizer settings when it makes the detector."""
+    if float(opts.get("ref_lr", 0.0) or 0.0) <= 0.0:
+        return
+    lr, optim_lr = float(opts["lr"]), float(optim_lr)
+    if not abs(lr - optim_lr) <= 1e-9 * max(abs(lr), abs(optim_lr)):
+        raise ValueError(f"the LR-scaled detector: its lr={lr:g} is not the optimizer's learning rate {optim_lr:g}")
+    steps = -1 if warmup_steps is None else int(warmup_steps)
+    ratio = 0.0 if warmup_ratio is None else float(warmup_ratio)
+    if str(scheduler) != "constant" or steps > 0 or ratio > 0.0:
+        raise ValueError(f"the LR-scaled detector needs a constant learning rate without warm-up, got the schedule "
+                         f"{scheduler!r} with lr_warmup_steps={warmup_steps!r} and lr_warmup_steps_ratio={warmup_ratio!r}")
 
 
 class EntropyTrigger:
@@ -715,10 +771,12 @@ class EntropyTrigger:
     call per trainer step); a step not later than the last one is ignored (the current state is returned). to_text and
     from_text carry the state across a resume (the trainer keeps it in GRPO_AG_TRIGGER_FILE). With half=1 the window test and
     the half-window test must hold at the same step (the module's docstring), and the state keeps (step, H_t, h_t) of every
-    step (series), so that roll_back can return it exactly to an older step."""
+    step (series), so that roll_back can return it exactly to an older step. `window` and `weight` are the window and the
+    EMA's weight in use: the options' own, or with ref_lr those of the run's learning rate (trigger_window_and_weight)."""
 
     def __init__(self, opts):
         self.o = dict(opts)
+        self.window, self.weight = trigger_window_and_weight(self.o)
         self.first = []          # the first `warm` values; h0 = their mean
         self.h0 = None
         self.ema = None
@@ -735,6 +793,10 @@ class EntropyTrigger:
     @property
     def uses_half(self):
         return int(self.o.get("half", 0)) == 1
+
+    @property
+    def lr_scaled(self):
+        return float(self.o.get("ref_lr", 0.0) or 0.0) > 0.0
 
     @property
     def zeta(self):
@@ -760,7 +822,7 @@ class EntropyTrigger:
         if self.last_step is None or self.last_step <= last:
             return
         kept = [r for r in self.series if r[0] <= last]
-        w = self.o["window"]
+        w = self.window
         self.series = kept
         self.first = [h for _, h, _ in kept[: self.o["warm"]]]
         self.h0 = float(np.mean(self.first)) if self.first else None
@@ -779,10 +841,10 @@ class EntropyTrigger:
         if len(self.first) < self.o["warm"]:
             self.first.append(h)
             self.h0 = float(np.mean(self.first))
-        a = self.o["ema"]
+        a = self.weight
         self.ema = h if self.ema is None else (1.0 - a) * self.ema + a * h
         self.hist.append((step, self.ema))
-        w = self.o["window"]
+        w = self.window
         self.hist = self.hist[-(w + 1):]
         consumed = self.h0 - self.ema
         drop = self.hist[0][1] - self.ema if len(self.hist) == w + 1 else float("nan")
@@ -809,6 +871,9 @@ class EntropyTrigger:
         opts = dict(self.o)
         if not self.uses_half:
             opts.pop("half", None)       # without the half-window test the file is the window test's, as before
+        if not self.lr_scaled:
+            opts.pop("lr", None)         # without the LR scaling the file is as before
+            opts.pop("ref_lr", None)
         d = {"opts": opts, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
              "fired_step": self.fired_step, "last_step": self.last_step}
         if self.uses_half:
@@ -819,6 +884,14 @@ class EntropyTrigger:
     def from_text(cls, text, opts=None):
         d = json.loads(text)
         t = cls(opts if opts is not None else d["opts"])
+        was_opts = {**TRIGGER_DEFAULTS, **d.get("opts", {})}
+        if opts is not None and d.get("last_step") is not None and (t.lr_scaled or float(was_opts.get("ref_lr") or 0.0) > 0.0):
+            # the LR-scaled detector: a state with steps was written with a window and a weight, and the detector that
+            # continues it must use the same (without the scaling on either side nothing is checked, as before)
+            was = trigger_window_and_weight(was_opts)
+            if was != (t.window, t.weight):
+                raise ValueError(f"EntropyTrigger: this state file was written with the window {was[0]} and the weight "
+                                 f"{was[1]:g}; the options now give {t.window} and {t.weight:g}. A run keeps its detector")
         t.first, t.h0, t.ema = list(d["first"]), d["h0"], d["ema"]
         t.hist = [(int(s), float(e)) for s, e in d["hist"]]
         t.fired_step, t.last_step = d["fired_step"], d["last_step"]

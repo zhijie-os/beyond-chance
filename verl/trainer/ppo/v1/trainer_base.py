@@ -1834,7 +1834,9 @@ class PPOTrainer(ABC):
     # ---- AGN: Algorithms 1 to 3 of "Beyond Chance" (verl/trainer/ppo/agn.py, examples/agn/README.md) ------------------------
     # The environment variables (examples/agn/run_agn.sh sets them):
     #   GRPO_AG_TRIGGER="entropy:frac=0.05,window=20,ema=0.1,warm=3"   the plateau detector, on every step
-    #                                    (",half=1": the window test and the half-window test at the same step, agn.py)
+    #                                    (",half=1": the window test and the half-window test at the same step, agn.py;
+    #                                    ",lr=<the actor's learning rate>,ref_lr=3e-6": the LR-scaled detector, whose window
+    #                                    and smoothing are counted in learning rate spent, agn.py)
     #   GRPO_AG_TRIGGER_FILE=<path>      the detector's state, written every step and read on a resume
     #   GRPO_AG_TRIGGER_STOP=1           stop after the fire step's checkpoint (the base stage)
     #   GRPO_AG_LR_MULT_FILE=<path>      the second-moment correction's factor and EMAs, read by refnorm_adamw.LrMultAdamW
@@ -1925,8 +1927,11 @@ class PPOTrainer(ABC):
             metrics["continual/ag_trigger_fired"] = int(trig.fired)
             metrics["continual/ag_trigger_step"] = tinfo["fired_step"] if tinfo["fired_step"] is not None else -1
             if not getattr(self, "_trig_logged", False):
+                scaled = ""
+                if trig.lr_scaled:
+                    scaled = f"; LR-scaled: window {trig.window} updates, weight {trig.weight:.6g} at this run's learning rate"
                 print(f"[agn] GRPO_AG_TRIGGER={trig_spec}: step {step}, per-token entropy {h_tok:.4f} ({h_src}; {agg_mode}), "
-                      f"h0 {tinfo['h0']:.4f}", flush=True)
+                      f"h0 {tinfo['h0']:.4f}{scaled}", flush=True)
                 self._trig_logged = True
             if trig.fired and not getattr(self, "_trig_fired_logged", False):
                 tail = ""
@@ -2122,13 +2127,18 @@ class PPOTrainer(ABC):
         trig = getattr(self, "_ag_trigger", None)
         if trig is not None:
             return trig
-        from verl.trainer.ppo.agn import EntropyTrigger, parse_trigger
+        from verl.trainer.ppo.agn import EntropyTrigger, check_trigger_rate, parse_trigger
 
         trig_spec = os.environ.get("GRPO_AG_TRIGGER", "").strip()
         if not trig_spec:
             raise ValueError("AGN: GRPO_ADAPTIVE_G, GRPO_AG_LR_MULT_FEED and GRPO_MATCHED_CUT_SCHEDULE need the plateau detector "
                              "(GRPO_AG_TRIGGER)")
         trig_opts = parse_trigger(trig_spec)
+        if trig_opts.get("ref_lr", 0.0) > 0.0:
+            # the LR-scaled detector: its rate must be the actor's, on a constant schedule without warm-up
+            optim = self.config.actor_rollout_ref.actor.optim
+            check_trigger_rate(trig_opts, float(optim.lr), str(getattr(optim, "lr_scheduler_type", "constant")),
+                               getattr(optim, "lr_warmup_steps", -1), getattr(optim, "lr_warmup_steps_ratio", 0.0))
         trig_file = os.environ.get("GRPO_AG_TRIGGER_FILE", "").strip()
         step = int(self.global_steps)
         trig = EntropyTrigger(trig_opts)
