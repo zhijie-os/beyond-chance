@@ -636,6 +636,15 @@ def noise_ema(state, s_ag, s_ref, beta2=0.999):
     return (e_ag, e_ref), ratio, float(np.sqrt(ratio))
 
 
+def correction_on(env_value):
+    """GRPO_AG_CORRECTION: "1" (or unset, None) keeps the second-moment correction, "0" switches it off (an ablation: the factor
+    file then holds 1 at every step and AdamW keeps its own second moment). Another value raises ValueError."""
+    v = "1" if env_value is None else str(env_value).strip()
+    if v not in ("0", "1"):
+        raise ValueError(f"GRPO_AG_CORRECTION must be 0 or 1, got {env_value!r}")
+    return v == "1"
+
+
 def read_lr_mult_file(path):
     """The trainer's factor file: (step, factor, ema_agn, ema_base), the EMAs None when the file has the form "<step> <factor>";
     None when the file is missing or unreadable. The trainer writes "<step> <factor> <ema_agn> <ema_base> ema" at every update
@@ -681,14 +690,15 @@ def ema_units_factor(file_units, run_units):
     return (float(run_units) / float(file_units)) ** 2
 
 
-TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "half": 0}
+TRIGGER_DEFAULTS = {"frac": 0.05, "window": 20, "ema": 0.1, "warm": 3, "force": 0, "half": 0, "at": 0}
 
 
 def parse_trigger(spec, defaults=None):
     """'entropy' or 'entropy:frac=0.05,window=20,ema=0.1,warm=3' -> dict over `defaults` (TRIGGER_DEFAULTS if None; window,
     warm and force are ints). Another kind or an unknown key is refused. force=N is for tests only: the detector fires at step
     N whatever the entropy, so a short run reaches the switch. half=1 adds the half-window test (the module's docstring); 0,
-    the default, leaves the window test alone."""
+    the default, leaves the window test alone. at=N (an ablation): the switch is at step N exactly and the detector's own
+    tests do not fire it, so a run switches where another run's detector fired; at and force are not set together."""
     kind, _, rest = (spec or "").strip().partition(":")
     if kind != "entropy":
         raise ValueError(f"trigger must be 'entropy[:k=v,...]', got {spec!r}")
@@ -700,13 +710,16 @@ def parse_trigger(spec, defaults=None):
         if not sep or k not in out:
             raise ValueError(f"trigger option must be one of {sorted(out)} as k=v, got {part!r}")
         out[k] = float(v)
-    for k in ("window", "warm", "force"):
+    for k in ("window", "warm", "force", "at"):
         out[k] = int(out[k])
     if out["half"] not in (0, 1):
         raise ValueError(f"trigger option half must be 0 or 1, got {out['half']!r}")
     out["half"] = int(out["half"])
-    if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0):
+    if not (0 < out["frac"] < 1 and 0 < out["ema"] <= 1 and out["window"] >= 1 and out["warm"] >= 1 and out["force"] >= 0
+            and out["at"] >= 0):
         raise ValueError(f"bad trigger options {out}")
+    if out["at"] and out["force"]:
+        raise ValueError(f"trigger options at and force cannot both be set, got at={out['at']}, force={out['force']}")
     return out
 
 
@@ -795,6 +808,10 @@ class EntropyTrigger:
             half_drop = e_half - self.ema if e_half is not None else float("nan")
             half_share = half_drop / consumed if (consumed > 0 and half_drop == half_drop) else float("nan")
             ok = ok and half_drop == half_drop and half_drop < self.zeta * consumed
+        if self.o.get("at", 0):
+            ok = False                      # at=N: the detector's own tests do not fire it (an ablation)
+            if self.fired_step is None and step >= self.o["at"]:
+                self.fired_step = step
         if self.fired_step is None and ok:
             self.fired_step = step
         if self.fired_step is None and self.o.get("force", 0) and step >= self.o["force"]:
@@ -809,6 +826,8 @@ class EntropyTrigger:
         opts = dict(self.o)
         if not self.uses_half:
             opts.pop("half", None)       # without the half-window test the file is the window test's, as before
+        if not opts.get("at", 0):
+            opts.pop("at", None)         # without at=N the file is as before
         d = {"opts": opts, "first": self.first, "h0": self.h0, "ema": self.ema, "hist": self.hist,
              "fired_step": self.fired_step, "last_step": self.last_step}
         if self.uses_half:

@@ -30,6 +30,10 @@
 # braces (it is passed inside a Hydra value). PYTHON is the interpreter of the environment verl is installed in (default
 # python3). EXTRA_OVERRIDES (optional): Hydra overrides, separated by spaces, placed after all of the settings below, e.g.
 # memory settings for other GPUs; unset, the settings are the paper's.
+# Two ablations (not the paper's AGN): TRIGGER_AT=<step> switches at that step exactly, the detector's own tests off (so a
+# run can switch where another run's detector fired; not with TRIGGER_FORCE). CORRECTION=0 runs the AGN stage without the
+# second-moment correction (verl/trainer/ppo/agn.py correction_on): the factor file holds 1 and AdamW keeps its own second
+# moment. A folder keeps its CORRECTION (written in OUT/correction by the AGN stage).
 # A run that stops early continues from its last save when the same line is run again.
 set -euo pipefail
 
@@ -50,6 +54,13 @@ SAMPLER=${SAMPLER:-two_round}
 case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
 TRIGGER_HALF=${TRIGGER_HALF:-1}
 case "$TRIGGER_HALF" in 0|1) ;; *) echo "TRIGGER_HALF must be 0 or 1"; exit 1 ;; esac
+TRIGGER_AT=${TRIGGER_AT:-}
+if [ -n "$TRIGGER_AT" ]; then
+  [[ "$TRIGGER_AT" =~ ^[1-9][0-9]*$ ]] || { echo "TRIGGER_AT must be a step >= 1"; exit 1; }
+  [ -z "${TRIGGER_FORCE:-}" ] || { echo "TRIGGER_AT and TRIGGER_FORCE cannot both be set"; exit 1; }
+fi
+CORRECTION=${CORRECTION:-1}
+case "$CORRECTION" in 0|1) ;; *) echo "CORRECTION must be 0 or 1"; exit 1 ;; esac
 case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
@@ -131,10 +142,17 @@ if [ "$AFTER_BASE" = 1 ] && [ "$STAGE" != agn ]; then echo "$ALGO:base+$STAGE" >
 echo "$SAMPLER" > "$SMARK"
 echo "half=$TRIGGER_HALF" > "$DMARK"
 
-TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE},half=$TRIGGER_HALF"
+TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE}${TRIGGER_AT:+,at=$TRIGGER_AT},half=$TRIGGER_HALF"
+if [ "$STAGE" = agn ]; then   # the folder's correction: a run keeps it
+  CMARK=$OUT/correction
+  if [ -f "$CMARK" ] && [ "$(cat "$CMARK")" != "correction=$CORRECTION" ]; then
+    echo "ERROR: $OUT holds a run with $(cat "$CMARK"); it cannot continue with CORRECTION=$CORRECTION"; exit 1
+  fi
+  echo "correction=$CORRECTION" > "$CMARK"
+fi
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
-      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
+      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE GRPO_AG_CORRECTION
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
 if [ "$SAMPLER" = two_round ]; then
   AGN_SPEC="$AGN_SPEC,two_round=1"; N_STAGE=$G; FEED="1,two_round=1"   # the algorithms' units; rollout.n stays G
@@ -147,6 +165,9 @@ OPT=()
 if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
   export GRPO_AG_TRIGGER=$TRIG GRPO_AG_TRIGGER_FILE=$CK/ag_trigger.json GRPO_AG_LR_MULT_FILE=$CK/lr_mult.txt
   [ "$STAGE" = agn ] || SECOND_MOMENT=""
+  if [ "$STAGE" = agn ] && [ "$CORRECTION" = 0 ]; then   # the ablation: no second-moment swap, the file's factor 1
+    SECOND_MOMENT=""; export GRPO_AG_CORRECTION=0
+  fi
   OPT=(actor_rollout_ref.actor.optim.optimizer_impl=verl.trainer.ppo.refnorm_adamw actor_rollout_ref.actor.optim.optimizer=LrMultAdamW
        "actor_rollout_ref.actor.optim.override_optimizer_config={lr_mult_file:$CK/lr_mult.txt$SECOND_MOMENT}")
   case "$STAGE:$ALGO" in

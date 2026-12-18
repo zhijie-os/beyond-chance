@@ -1847,6 +1847,10 @@ class PPOTrainer(ABC):
     #                                    without it, the emulation on n sampled answers per prompt (agn.py's docstring).
     #                                    Every algorithm reaches the switch through its base stage.
     #   GRPO_AG_LR_MULT_BETA2=<b>        optional: the EMAs' weight (default: the actor's AdamW beta_2)
+    #   GRPO_AG_CORRECTION=0             an ablation: AGN without the second-moment correction. The EMAs are kept and the
+    #                                    factor they give is logged (continual/ag_lr_mult_unapplied), but the factor file holds
+    #                                    1 at every step; the launcher then gives LrMultAdamW no second_moment, so the step is
+    #                                    AdamW's own. Unset or 1: the correction, as in the paper
     #   GRPO_MATCHED_CUT_SCHEDULE=<path> the matched cut (Algorithm 4), with GRPO_AG_LR_MULT_FEED and without AGN: from the step
     #                                    after the fire step, the factor of each step is the file's sqrt(b_t) in place of 1
     #                                    ("<step> <factor>" per line, built by examples/agn/matched_cut.py from the AGN run's log)
@@ -1858,8 +1862,10 @@ class PPOTrainer(ABC):
         cut_file = os.environ.get("GRPO_MATCHED_CUT_SCHEDULE", "").strip()
         if not (trig_spec or ag_spec or feed or cut_file):
             return
-        from verl.trainer.ppo.agn import (agn_update, feed_energy, matched_cut_factor, noise_ema, parse_feed_opts, parse_spec,
-                                          read_lr_schedule, screen_rows, screen_whiten_stats, token_divisor_scale)
+        from verl.trainer.ppo.agn import (agn_update, correction_on, feed_energy, matched_cut_factor, noise_ema, parse_feed_opts,
+                                          parse_spec, read_lr_schedule, screen_rows, screen_whiten_stats, token_divisor_scale)
+
+        corr_on = correction_on(os.environ.get("GRPO_AG_CORRECTION"))
 
         if not trig_spec:
             raise ValueError("AGN: GRPO_ADAPTIVE_G, GRPO_AG_LR_MULT_FEED and GRPO_MATCHED_CUT_SCHEDULE need the plateau detector "
@@ -2053,6 +2059,13 @@ class PPOTrainer(ABC):
         state = self._agn_ema_state(mult_file, units=units)
         state, var_ema, factor = noise_ema(state, s_agn, s_base, beta2)
         self._ag_lr_ema = state
+        if not corr_on:   # the ablation without the correction: the EMAs go on, the file's factor is 1
+            metrics["continual/ag_lr_mult_unapplied"] = factor
+            if not getattr(self, "_ag_logged_nocorr", False):
+                print(f"[agn] GRPO_AG_CORRECTION=0: the second-moment correction is off from step {step}: the factor file holds 1 "
+                      f"(its factor here would be {factor:.6f}, logged as continual/ag_lr_mult_unapplied)", flush=True)
+                self._ag_logged_nocorr = True
+            factor = 1.0
         self._agn_write_factor(mult_file, step, factor, state, units=units)
         var_step = s_agn / s_base if s_base > 0.0 else 1.0
         metrics["continual/ag_noise_var_ratio"] = var_step
