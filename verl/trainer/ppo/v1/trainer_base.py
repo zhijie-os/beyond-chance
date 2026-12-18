@@ -1850,7 +1850,9 @@ class PPOTrainer(ABC):
     #   GRPO_AG_CORRECTION=0             an ablation: AGN without the second-moment correction. The EMAs are kept and the
     #                                    factor they give is logged (continual/ag_lr_mult_unapplied), but the factor file holds
     #                                    1 at every step; the launcher then gives LrMultAdamW no second_moment, so the step is
-    #                                    AdamW's own. Unset or 1: the correction, as in the paper
+    #                                    AdamW's own. Both AGN paths (the emulation and two_round=1) honour it, and the factor
+    #                                    writer refuses any factor other than 1 while it is 0. Unset or 1: the correction, as in
+    #                                    the paper
     #   GRPO_MATCHED_CUT_SCHEDULE=<path> the matched cut (Algorithm 4), with GRPO_AG_LR_MULT_FEED and without AGN: from the step
     #                                    after the fire step, the factor of each step is the file's sqrt(b_t) in place of 1
     #                                    ("<step> <factor>" per line, built by examples/agn/matched_cut.py from the AGN run's log)
@@ -2120,8 +2122,12 @@ class PPOTrainer(ABC):
     def _agn_write_factor(mult_file, step, factor, state, units=None):
         """Writes "<step> <factor> <ema_agn> <ema_base> ema", followed by "units=<u>" when the sums are not in
         agn.EMULATION_UNITS (the two-round sampler's are in units 1)."""
-        from verl.trainer.ppo.agn import EMULATION_UNITS
+        from verl.trainer.ppo.agn import EMULATION_UNITS, correction_on
 
+        if not correction_on(os.environ.get("GRPO_AG_CORRECTION")) and abs(float(factor) - 1.0) > 1e-12:
+            # every path that writes a factor passes here: with the correction off, nothing but 1 reaches the optimizer
+            raise RuntimeError(f"[agn] GRPO_AG_CORRECTION=0, but the factor {float(factor):.6f} was about to be written to "
+                               f"{mult_file} at step {step}: with the correction off every factor must be 1")
         tail = "" if units is None or float(units) == EMULATION_UNITS else f" units={float(units):g}"
         os.makedirs(os.path.dirname(os.path.abspath(mult_file)), exist_ok=True)
         tmp = mult_file + ".tmp"
@@ -2308,7 +2314,7 @@ class PPOTrainer(ABC):
         exactly the answers the two rounds drew for this step (agn.two_round_update checks it): the advantages of the
         undecided prompts (Dr. GRPO, DAPO) or PPO's multipliers, DAPO's token divisor, and the two sums of the second-moment
         correction, in the algorithms' units (the factor file says "units=1")."""
-        from verl.trainer.ppo.agn import (noise_ema, screen_whiten_stats, two_round_rows, two_round_screen_rows,
+        from verl.trainer.ppo.agn import (correction_on, noise_ema, screen_whiten_stats, two_round_rows, two_round_screen_rows,
                                           two_round_token_scale, two_round_update)
 
         got = self._agn_plan_now()
@@ -2354,6 +2360,14 @@ class PPOTrainer(ABC):
         state = self._agn_ema_state(mult_file, units=1.0)
         state, var_ema, factor = noise_ema(state, s_agn, s_base, beta2)
         self._ag_lr_ema = state
+        if not correction_on(os.environ.get("GRPO_AG_CORRECTION")):
+            # the ablation without the correction, on the two-round path: the EMAs go on, the file's factor is 1
+            metrics["continual/ag_lr_mult_unapplied"] = factor
+            if not getattr(self, "_ag_logged_nocorr", False):
+                print(f"[agn] GRPO_AG_CORRECTION=0: the second-moment correction is off from step {step}: the factor file holds 1 "
+                      f"(its factor here would be {factor:.6f}, logged as continual/ag_lr_mult_unapplied)", flush=True)
+                self._ag_logged_nocorr = True
+            factor = 1.0
         self._agn_write_factor(mult_file, step, factor, state, units=1.0)
         var_step = s_agn / s_base if s_base > 0.0 else 1.0
         metrics["continual/ag_noise_var_ratio"] = var_step

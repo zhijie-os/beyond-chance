@@ -21,6 +21,10 @@
 3. The launcher (examples/agn/run_agn.sh) with a stand-in interpreter: TRIGGER_AT in the spec, its refusals; CORRECTION=0 in
    the AGN stage gives LrMultAdamW no second_moment and the trainer GRPO_AG_CORRECTION=0, writes OUT/correction, and a folder
    keeps it; CORRECTION=1 (the default) is the paper's AGN stage.
+4. The trainer (verl/trainer/ppo/v1/trainer_base.py, read as text: it needs torch to import): every function that computes the
+   factor (noise_ema) reads GRPO_AG_CORRECTION, the two-round path sets the factor to 1 before it writes it, and the factor
+   writer, run on its own, refuses any factor other than 1 while GRPO_AG_CORRECTION=0. On 12-18 the switch was only in the
+   emulation's path (_agn), and the two-round path (_agn_two_round) wrote the correction's factor.
 """
 
 import importlib.util
@@ -187,6 +191,74 @@ def test_the_launchers_correction():
         o = run("bad", CORRECTION="2")
         assert "CORRECTION must be 0 or 1" in o and "STUB" not in o, o
     finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+_TRAINER = os.path.join(_REPO, "verl", "trainer", "ppo", "v1", "trainer_base.py")
+
+
+def _trainer_functions():
+    import ast
+
+    src = open(_TRAINER).read()
+    out = {}
+    for node in ast.walk(ast.parse(src)):
+        if isinstance(node, ast.FunctionDef):
+            out.setdefault(node.name, []).append(ast.get_source_segment(src, node))
+    return out
+
+
+def test_every_agn_path_reads_the_switch():
+    fns = _trainer_functions()
+    users = sorted({name for name, segs in fns.items() for seg in segs if "noise_ema(" in seg})
+    assert "_agn" in users and "_agn_two_round" in users, users
+    for name in users:
+        for seg in fns[name]:
+            assert "correction_on(" in seg, f"{name} computes the factor without reading GRPO_AG_CORRECTION"
+    (seg,) = fns["_agn_two_round"]
+    i = seg.index('if not correction_on(os.environ.get("GRPO_AG_CORRECTION")):')
+    j = seg.index("factor = 1.0", i)
+    k = seg.index("self._agn_write_factor(", j)
+    assert i < j < k
+    (seg,) = fns["_agn_write_factor"]
+    assert "correction_on(" in seg and "raise RuntimeError" in seg, seg
+
+
+def _writer():
+    import textwrap
+
+    (seg,) = _trainer_functions()["_agn_write_factor"]
+    line = "from verl.trainer.ppo.agn import EMULATION_UNITS, correction_on"
+    assert seg.count(line) == 1, seg
+    ns = {"os": os, "EMULATION_UNITS": agn.EMULATION_UNITS, "correction_on": agn.correction_on}
+    exec(textwrap.dedent(seg).replace(line, "pass"), ns)
+    return ns["_agn_write_factor"]
+
+
+def test_the_writer_refuses_a_factor_with_the_correction_off():
+    write = _writer()
+    tmp = tempfile.mkdtemp()
+    old = os.environ.pop("GRPO_AG_CORRECTION", None)
+    try:
+        f = os.path.join(tmp, "ck", "lr_mult.txt")
+        state = (2.0e3, 4.0e3)
+        for val in (None, "1"):
+            os.environ.pop("GRPO_AG_CORRECTION", None)
+            if val is not None:
+                os.environ["GRPO_AG_CORRECTION"] = val
+            write(f, 69, 0.996, state, units=1.0)
+            assert open(f).read().split()[:2] == ["69", "0.996000"], open(f).read()
+        os.environ["GRPO_AG_CORRECTION"] = "0"
+        assert _raises(RuntimeError, write, f, 70, 0.995, state, 1.0)
+        assert open(f).read().split()[:2] == ["69", "0.996000"], open(f).read()      # nothing was written
+        write(f, 70, 1.0, state, units=1.0)
+        assert open(f).read().split()[:2] == ["70", "1.000000"], open(f).read()
+        os.environ["GRPO_AG_CORRECTION"] = "yes"
+        assert _raises(ValueError, write, f, 71, 1.0, state, 1.0)
+    finally:
+        os.environ.pop("GRPO_AG_CORRECTION", None)
+        if old is not None:
+            os.environ["GRPO_AG_CORRECTION"] = old
         shutil.rmtree(tmp, ignore_errors=True)
 
 
