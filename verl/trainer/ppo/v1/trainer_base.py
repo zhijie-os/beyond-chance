@@ -113,6 +113,28 @@ def _count_tq_prompt_groups(partition_id: str = "train") -> int:
     return sum(1 for tag in data.get(partition_id, {}).values() if tag.get("is_prompt", False))
 
 
+class _PositionedDataset(torch.utils.data.Dataset):
+    """ReMind (verl/trainer/ppo/remind.py): the training dataset with every row carrying its dataset position as `ds_pos`, the
+    identity a prompt keeps across steps. A prompt is re-fetched for review by this position. Everything else is delegated to
+    the wrapped dataset."""
+
+    def __init__(self, ds):
+        self.ds = ds
+
+    def __len__(self):
+        return len(self.ds)
+
+    def __getitem__(self, i):
+        row = self.ds[i]
+        row["ds_pos"] = int(i)
+        return row
+
+    def __getattr__(self, name):
+        if name == "ds":
+            raise AttributeError(name)
+        return getattr(self.ds, name)
+
+
 class PPOTrainer(ABC):
     """Base class for PPO trainer.
 
@@ -739,6 +761,9 @@ class PPOTrainer(ABC):
             is_train=True,
             max_samples=self.config.data.get("train_max_samples", -1),
         )
+        if os.environ.get("GRPO_REMIND", "").strip():
+            # ReMind (verl/trainer/ppo/remind.py) re-fetches a prompt for review by its dataset position: every row carries it
+            self.train_dataset = _PositionedDataset(self.train_dataset)
         self.val_dataset = create_rl_dataset(
             self.config.data.val_files,
             self.config.data,
@@ -1497,8 +1522,157 @@ class PPOTrainer(ABC):
             self.train_dataloader_it = iter(self.train_dataloader)
             batch_dict = next(self.train_dataloader_it)
 
+        n_review = 0
+        if self._remind() is not None:
+            batch_dict, n_review = self._remind_splice(batch_dict)
         batch_dict["uid"] = np.array([str(uuid.uuid4()) for _ in range(len(batch_dict["raw_prompt"]))], dtype=object)
+        if self._remind() is not None:
+            self._remind_record(batch_dict, n_review)
+            batch_dict.pop("ds_pos", None)     # recorded above; the batch that goes downstream is the usual one
         return tu.get_tensordict(batch_dict)
+
+    # ---- ReMind, the replay baseline (verl/trainer/ppo/remind.py; Qin et al., arXiv 2606.03087, section 3.3) -------------------
+    # GRPO_REMIND="r=0.10,f=5,p_add=0.25,seed=S" (or "1" for the defaults) turns it on; GRPO_REMIND_FILE keeps the queue across a
+    # resume; GRPO_REMIND_K (default 8) is the number of answers mastery is judged on. Every f steps the last floor(r x batch) rows
+    # of the fetched batch are replaced by the queue's head prompts (re-fetched from the dataset by position, with fresh uids),
+    # rolled out and trained like any other prompt. When the step's rewards are in (_compute_advantage), mastered fresh prompts
+    # are enqueued with probability p_add, and the reviewed prompts leave the queue (retained) or go to its tail (regressed).
+    # Logged: continual/remind_queue, remind_reviews, remind_retained, remind_regressed, remind_enqueued, remind_mastered_fresh,
+    # remind_dropped_fresh. Moved from the research repository's trainer (2026-11-02) with the module's new name, the check of
+    # the settings (_remind_check) and the lines' prefix.
+    def _remind(self):
+        spec = os.environ.get("GRPO_REMIND", "").strip()
+        if not spec:
+            return None
+        q = getattr(self, "_remind_q", None)
+        if q is None:
+            from verl.trainer.ppo.remind import ReviewQueue, parse_remind
+
+            opts = parse_remind(spec)
+            self._remind_check()
+            path = os.environ.get("GRPO_REMIND_FILE", "").strip()
+            bsz = int(self.config.data.train_batch_size)
+            if self.global_steps > 1 and path and os.path.exists(path):
+                with open(path) as f:
+                    q = ReviewQueue.from_text(f.read(), opts)
+                # a resume from a checkpoint older than the file: the reviews planned at or after the resumed step are re-planned
+                # from the queue (nothing was popped for them); enqueues made in the re-run steps are kept (duplicates are refused)
+                q.in_review = {s: v for s, v in q.in_review.items() if s < self.global_steps}
+                if q.last_step is not None and q.last_step > self.global_steps - 1:
+                    q.last_step = self.global_steps - 1
+                print(f"[remind] GRPO_REMIND={spec}: resumed at step {self.global_steps}; queue {len(q)} prompts from the file "
+                      f"(its last step {q.last_step}); reviews every {opts['f']} steps, {q.n_reviews(bsz)} of {bsz} prompts", flush=True)
+            else:
+                q = ReviewQueue(opts)
+                print(f"[remind] GRPO_REMIND={spec}: {opts}; reviews every {opts['f']} steps, {q.n_reviews(bsz)} of {bsz} prompts "
+                      f"replaced from the queue's head; mastery = all {os.environ.get('GRPO_REMIND_K', '8')} answers right; state "
+                      f"file {path or '(none)'}; a new queue at step {self.global_steps}", flush=True)
+            self._remind_q = q
+            self._remind_pending = {}          # step -> the step's planned review positions still to be spliced in
+            self._remind_fresh_uids = {}       # uid -> dataset position, fresh prompts not yet scored
+            self._remind_review_uids = {}      # uid -> dataset position, reviewed prompts not yet scored
+            self._remind_logged = 0
+        return q
+
+    def _remind_check(self):
+        """ReMind's settings: the base algorithm's batches, one dataloader fetch per update in the sync trainer, K answers per
+        prompt at least. Raises ValueError, naming every setting that differs."""
+        need = []
+        other = [k for k in ("GRPO_ADAPTIVE_G", "GRPO_AG_TRIGGER", "GRPO_AG_LR_MULT_FILE", "GRPO_MATCHED_CUT_SCHEDULE", "GRPO_VIP")
+                 if os.environ.get(k, "").strip()]
+        if other:
+            need.append(f"no AGN or VIP variable (got {', '.join(other)})")
+        if self.trainer_mode != "sync" or self.parameter_sync_step != 1:
+            need.append(f"the sync trainer with one update per step (got trainer_mode {self.trainer_mode}, parameter_sync_step "
+                        f"{self.parameter_sync_step})")
+        bsz = int(self.config.data.train_batch_size)
+        gen = int(self.config.data.get("gen_batch_size", None) or bsz)
+        if gen != bsz:
+            need.append(f"one dataloader fetch per update (gen_batch_size {gen}, train_batch_size {bsz})")
+        fg = self.config.algorithm.get("filter_groups", None)
+        if fg is not None and fg.get("enable", False):
+            need.append("no filter of groups (DAPO's dynamic sampling)")
+        k = int(os.environ.get("GRPO_REMIND_K", "8") or 8)
+        n = int(self.config.actor_rollout_ref.rollout.n)
+        if n < k:
+            need.append(f"at least K = {k} answers per prompt (rollout.n {n})")
+        if need:
+            raise ValueError("GRPO_REMIND needs " + "; ".join(need))
+
+    def _remind_splice(self, batch_dict):
+        """Replace the last rows of this dataloader chunk with the step's pending review prompts; returns (batch_dict, n_review)."""
+        q = self._remind_q
+        step = int(self.global_steps)
+        if "ds_pos" not in batch_dict:
+            raise RuntimeError("GRPO_REMIND: the training batch has no ds_pos field (the dataset was not wrapped by _PositionedDataset)")
+        if step not in self._remind_pending:
+            self._remind_pending = {step: list(q.plan(step, int(self.config.data.train_batch_size)))}   # one step's plan at a time
+        pending = self._remind_pending[step]
+        if not pending:
+            return batch_dict, 0
+        n_rows = len(batch_dict["raw_prompt"])
+        m = min(len(pending), n_rows)
+        ids = [int(pending.pop(0)) for _ in range(m)]
+        rows = collate_fn([self.train_dataset[p] for p in ids])
+        keep = n_rows - m
+        out = {}
+        for k, v in batch_dict.items():
+            if k not in rows:
+                raise RuntimeError(f"GRPO_REMIND: review rows lack the batch field {k!r}")
+            rv = rows[k]
+            if isinstance(v, torch.Tensor):
+                out[k] = torch.cat([v[:keep], rv.to(v.dtype)], dim=0)
+            elif isinstance(v, np.ndarray):
+                out[k] = np.concatenate([v[:keep], np.asarray(rv, dtype=object)])
+            else:
+                raise TypeError(f"GRPO_REMIND: cannot splice batch field {k!r} of type {type(v).__name__}")
+        return out, m
+
+    def _remind_record(self, batch_dict, n_review):
+        """After the uids are assigned: remember which uid is which prompt, and which rows are reviews (the last n_review)."""
+        uids = list(batch_dict["uid"])
+        pos = [int(p) for p in batch_dict["ds_pos"]]
+        keep = len(uids) - int(n_review)
+        for i, (u, p) in enumerate(zip(uids, pos)):
+            (self._remind_fresh_uids if i < keep else self._remind_review_uids)[u] = p
+        if n_review:
+            self._remind_dropped = getattr(self, "_remind_dropped", 0) + int(n_review)
+
+    def _remind_update(self, data, batch, metrics):
+        """At _compute_advantage: mastery of every prompt of the batch, the queue's update, metrics, the state file."""
+        from verl.trainer.ppo.remind import mastery_rows
+
+        q = self._remind_q
+        step = int(self.global_steps)
+        uids = np.asarray(list(data.non_tensor_batch["uid"]), dtype=object)
+        correct = (data.batch["token_level_scores"].sum(dim=-1).float() > 0.5).cpu().numpy()
+        npm = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+        if len(npm) != len(uids):
+            npm = np.ones(len(uids), dtype=bool)
+        k_master = min(int(os.environ.get("GRPO_REMIND_K", "8") or 8), int(self.config.actor_rollout_ref.rollout.n))
+        rows = mastery_rows(uids, correct, npm, k_master, seed=step)
+        mastered = {u: bool(r.size and r.all()) for u, r in rows.items()}
+        review = {u: self._remind_review_uids.pop(u) for u in list(rows) if u in self._remind_review_uids}
+        fresh = {u: self._remind_fresh_uids.pop(u) for u in list(rows) if u in self._remind_fresh_uids}
+        info = q.update(step, fresh, review, mastered)
+        dropped = getattr(self, "_remind_dropped", 0)
+        self._remind_dropped = 0
+        metrics.update({"continual/remind_queue": info["queue"], "continual/remind_reviews": info["reviews"],
+                        "continual/remind_retained": info["retained"], "continual/remind_regressed": info["regressed"],
+                        "continual/remind_enqueued": info["enqueued"], "continual/remind_mastered_fresh": info["mastered_fresh"],
+                        "continual/remind_dropped_fresh": dropped})
+        path = os.environ.get("GRPO_REMIND_FILE", "").strip()
+        if path:
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+            tmp = path + ".tmp"
+            with open(tmp, "w") as f:
+                f.write(q.to_text())
+            os.replace(tmp, path)
+        if self._remind_logged < 4 and (info["reviews"] or step == 1):
+            self._remind_logged += 1
+            print(f"[remind] GRPO_REMIND: step {step}: {info['fresh']} fresh prompts ({info['mastered_fresh']} mastered, "
+                  f"{info['enqueued']} enqueued), {info['reviews']} reviews ({info['retained']} retained, {info['regressed']} "
+                  f"regressed, {dropped} fresh rows dropped for them); queue {info['queue']}", flush=True)
 
     def _next_train_batch(self, num_prompts: int | None = None) -> TensorDict:
         """Fetch and coalesce the requested number of prompts."""
@@ -1775,6 +1949,9 @@ class PPOTrainer(ABC):
         data = DataProto(batch=data.to_padded_tensor())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
+        # ReMind (verl/trainer/ppo/remind.py): this step's prompts are scored (mastered or regressed) and its queue updated
+        if self._remind() is not None:
+            self._remind_update(data, batch, metrics)
 
         # 1. apply kl penalty to rewards
         if self.config.algorithm.use_kl_in_reward:

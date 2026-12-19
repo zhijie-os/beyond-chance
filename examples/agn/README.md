@@ -196,6 +196,26 @@ step through `LrMultAdamW`, as it applies AGN's correction, and logs it as `trig
 not hold stops the run. After the run the launcher compares the logged factors with the schedule (`matched_cut.py check`).
 In the log, the line `[agn] GRPO_MATCHED_CUT_SCHEDULE=...` reports the schedule and the first factor.
 
+## ReMind, the replay baseline (`STAGE=remind`)
+
+ReMind (Qin et al., "Learning to Solve, Forgetting to Retain: Correct-Set Turnover in RLVR", arXiv 2606.03087, section 3.3)
+replays prompts the model has mastered. A prompt whose G answers are all right is added to a queue with probability 0.25.
+Every 5 steps the queue's head, up to 10 % of the batch, replaces the last prompts of the fetched batch. A reviewed prompt
+that is still mastered leaves the queue, and one that regressed goes to its tail. `verl/trainer/ppo/remind.py` holds the
+rule, and its docstring states the two choices the paper leaves open. On Dr. GRPO only:
+
+```bash
+MODEL=/models/Qwen3-0.6B-Base TRAIN=train.parquet VAL=val.parquet OUT=runs/drgrpo_remind_s0 ALGO=drgrpo SEED=0 STAGE=remind \
+  bash examples/agn/run_agn.sh
+```
+
+- From step 1, in a new folder: the base algorithm with its G = 8 answers per prompt and the queue. No detector and no
+  second-moment correction: AdamW as the base algorithm's. `REMIND_SPEC` (default `r=0.10,f=5,p_add=0.25`, their defaults)
+  changes the constants, and the queue's draws use `SEED`.
+- The queue is written to `OUT/ckpt/remind.json` after each step, and a resumed run continues it.
+- `tests/trainer/ppo/test_remind_on_cpu.py` tests `remind.py`, the trainer's ReMind methods (with stand-ins for torch and the
+  dataloader) and the launcher's `STAGE=remind`.
+
 ## Notes
 - `tests/trainer/ppo/test_agn_on_cpu.py` tests `agn.py` (pytest, or `python tests/trainer/ppo/test_agn_on_cpu.py`).
   `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way, and

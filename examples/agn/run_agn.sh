@@ -14,13 +14,19 @@
 #     ... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo STAGE=matched bash examples/agn/run_agn.sh
 #     the base algorithm from the step after the fire step, its learning rate at step t multiplied by sqrt(b_t), b_t the
 #     ratio S^AGN / S^base that the AGN run logged at step t (examples/agn/matched_cut.py builds the schedule from its log).
+#   ReMind, the replay baseline (verl/trainer/ppo/remind.py), from step 1 in a new folder, on Dr. GRPO only:
+#     ... OUT=runs/drgrpo_remind_s0 ALGO=drgrpo STAGE=remind bash examples/agn/run_agn.sh
+#     the base algorithm with its G answers per prompt and the review queue of Qin et al. (arXiv 2606.03087, section 3.3):
+#     every 5 steps the queue's head (up to 10 % of the batch) replaces the last prompts of the fetched batch. REMIND_SPEC
+#     (default r=0.10,f=5,p_add=0.25, their defaults) changes the constants. The queue's draws use SEED. No detector and no
+#     second-moment correction: AdamW as the base algorithm's.
 #   SAMPLER=two_round (the default) runs AGN as Algorithms 1 to 3 state it: after the switch every prompt gets s = 4 answers,
 #   and each undecided prompt then gets G_q - 4 more from the same weights. SAMPLER=emulated draws 32 answers per prompt in one
 #   round and trains on the ones the two-round sampler would draw (verl/trainer/ppo/agn.py).
 #
 # Variables: MODEL (a Hugging Face model folder; a folder name starting with "Llama" selects the Llama settings of
 # grpo_v1_overrides.sh), TRAIN and VAL (verl parquet files), OUT (the run's folder: checkpoints, the detector's state, the
-# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain or matched), AGN_OUT (STAGE=matched: the OUT
+# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain, matched or remind), AGN_OUT (STAGE=matched: the OUT
 # of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
@@ -54,7 +60,12 @@ case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
 esac
-case "$STAGE" in base|agn|plain|matched) ;; *) echo "STAGE must be base, agn, plain or matched"; exit 1 ;; esac
+case "$STAGE" in base|agn|plain|matched|remind) ;; *) echo "STAGE must be base, agn, plain, matched or remind"; exit 1 ;; esac
+if [ "$STAGE" = remind ]; then
+  [ "$ALGO" = drgrpo ] || { echo "STAGE=remind runs on Dr. GRPO only (ALGO=drgrpo)"; exit 1; }
+  REMIND_SPEC=${REMIND_SPEC:-r=0.10,f=5,p_add=0.25}
+  case "$REMIND_SPEC" in *seed*) echo "REMIND_SPEC takes r, f and p_add; the queue's seed is SEED"; exit 1 ;; esac
+fi
 if [ "$STAGE" = matched ]; then
   : "${AGN_OUT:?STAGE=matched needs AGN_OUT, the folder of the AGN run that continued the same base stage}"
   [ -d "$AGN_OUT" ] || { echo "ERROR: no folder $AGN_OUT"; exit 1; }
@@ -134,7 +145,7 @@ echo "half=$TRIGGER_HALF" > "$DMARK"
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE},half=$TRIGGER_HALF"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
-      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
+      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE GRPO_REMIND GRPO_REMIND_FILE GRPO_REMIND_K
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
 if [ "$SAMPLER" = two_round ]; then
   AGN_SPEC="$AGN_SPEC,two_round=1"; N_STAGE=$G; FEED="1,two_round=1"   # the algorithms' units; rollout.n stays G
@@ -144,7 +155,7 @@ else
 fi
 N=$G
 OPT=()
-if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
+if [ "$STAGE" != remind ] && { [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; }; then
   export GRPO_AG_TRIGGER=$TRIG GRPO_AG_TRIGGER_FILE=$CK/ag_trigger.json GRPO_AG_LR_MULT_FILE=$CK/lr_mult.txt
   [ "$STAGE" = agn ] || SECOND_MOMENT=""
   OPT=(actor_rollout_ref.actor.optim.optimizer_impl=verl.trainer.ppo.refnorm_adamw actor_rollout_ref.actor.optim.optimizer=LrMultAdamW
@@ -157,6 +168,9 @@ if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
     # the matched cut: as plain, with the schedule's factor in place of 1 from the step after the fire step
     matched:*)   export GRPO_AG_LR_MULT_FEED=$FEED GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
   esac
+fi
+if [ "$STAGE" = remind ]; then   # ReMind from step 1: its options with the run's seed, mastery on the G answers, its queue's file
+  export GRPO_REMIND="$REMIND_SPEC,seed=$SEED" GRPO_REMIND_FILE=$CK/remind.json GRPO_REMIND_K=$G
 fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
 export TQ_DATA_UPDATE_RESPONSE_TIMEOUT=${TQ_DATA_UPDATE_RESPONSE_TIMEOUT:-600} TQ_STORAGE_HANDSHAKE_TIMEOUT=${TQ_STORAGE_HANDSHAKE_TIMEOUT:-300}
@@ -189,6 +203,8 @@ VAL_BEFORE=True
 RUN=$(basename "$OUT")
 if [ "$STAGE" = agn ] && [ "$SAMPLER" = two_round ]; then
   ANSWERS="4 answers per prompt, then G_q - 4 more per undecided prompt (the two-round sampler)"
+elif [ "$STAGE" = remind ]; then
+  ANSWERS="$N answers per prompt, with ReMind's review queue ($REMIND_SPEC)"
 else
   ANSWERS="$N answers per prompt"
 fi
