@@ -14,13 +14,19 @@
 #     ... OUT=runs/drgrpo_matched_s0 AGN_OUT=runs/drgrpo_s0 ALGO=drgrpo STAGE=matched bash examples/agn/run_agn.sh
 #     the base algorithm from the step after the fire step, its learning rate at step t multiplied by sqrt(b_t), b_t the
 #     ratio S^AGN / S^base that the AGN run logged at step t (examples/agn/matched_cut.py builds the schedule from its log).
+#   VIP, the allocation baseline (verl/trainer/ppo/vip.py), from step 1 in a new folder, on Dr. GRPO only:
+#     ... OUT=runs/drgrpo_vip_s0 ALGO=drgrpo STAGE=vip VIP_EMBED=train_embed.npz bash examples/agn/run_agn.sh
+#     G answers per prompt for the first 20 updates (the warm-up, while the predictor learns), then VIP's allocation of the
+#     same budget, 4 to 16 answers per prompt. The predictor's kernel width is 0.27, that of the authors' trainer (vip.py).
+#     VIP_EMBED is the training prompts' embeddings (examples/agn/vip_embed.py). No detector, no second-moment correction:
+#     AdamW as the base algorithm's. VIP_WARMUP (tests only) shortens the warm-up.
 #   SAMPLER=two_round (the default) runs AGN as Algorithms 1 to 3 state it: after the switch every prompt gets s = 4 answers,
 #   and each undecided prompt then gets G_q - 4 more from the same weights. SAMPLER=emulated draws 32 answers per prompt in one
 #   round and trains on the ones the two-round sampler would draw (verl/trainer/ppo/agn.py).
 #
 # Variables: MODEL (a Hugging Face model folder; a folder name starting with "Llama" selects the Llama settings of
 # grpo_v1_overrides.sh), TRAIN and VAL (verl parquet files), OUT (the run's folder: checkpoints, the detector's state, the
-# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain or matched), AGN_OUT (STAGE=matched: the OUT
+# factor file, train.log), ALGO (drgrpo, ppo or dapo), STAGE (base, agn, plain, matched or vip), AGN_OUT (STAGE=matched: the OUT
 # of the AGN run that continued the same base stage), SAMPLER (two_round or emulated; default two_round), SEED (default
 # 0), NGPU (GPUs on this node, default 1), STEPS (default 300), LR (default 3e-6), BATCH (prompts per update, default 64),
 # TEST_FREQ (validation every this many steps, default 20; 0 turns it off), TRIGGER_FORCE (tests only: the detector fires at
@@ -46,15 +52,25 @@ BATCH=${BATCH:-64}
 TEST_FREQ=${TEST_FREQ:-20}
 G=8                      # answers per prompt of the base algorithm
 N_AGN=32                 # answers sampled per prompt when AGN's sampler is emulated
-SAMPLER=${SAMPLER:-two_round}
-case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
+if [ "${STAGE:-}" = vip ]; then   # VIP has its own sampler: the answers per prompt come from its predictor
+  case "${SAMPLER:-vip}" in vip) SAMPLER=vip ;; *) echo "STAGE=vip has its own sampler; leave SAMPLER unset"; exit 1 ;; esac
+  [ -n "${VIP_EMBED:-}" ] || { echo "STAGE=vip needs VIP_EMBED, the embeddings of the training prompts (examples/agn/vip_embed.py)"; exit 1; }
+  [ -f "$VIP_EMBED" ] || { echo "ERROR: no $VIP_EMBED"; exit 1; }
+  VIP_EMBED=$(realpath "$VIP_EMBED")
+  VIP_WARMUP=${VIP_WARMUP:-20}
+  [[ "$VIP_WARMUP" =~ ^[0-9]+$ ]] || { echo "VIP_WARMUP must be a whole number of updates"; exit 1; }
+else
+  SAMPLER=${SAMPLER:-two_round}
+  case "$SAMPLER" in two_round|emulated) ;; *) echo "SAMPLER must be two_round or emulated"; exit 1 ;; esac
+fi
 TRIGGER_HALF=${TRIGGER_HALF:-1}
 case "$TRIGGER_HALF" in 0|1) ;; *) echo "TRIGGER_HALF must be 0 or 1"; exit 1 ;; esac
 case "$ALGO" in
   drgrpo|ppo|dapo) STAGE=${STAGE:?ALGO=$ALGO needs STAGE=base, then STAGE=agn (or STAGE=plain for the unchanged run)} ;;
   *) echo "ALGO must be drgrpo, ppo or dapo"; exit 1 ;;
 esac
-case "$STAGE" in base|agn|plain|matched) ;; *) echo "STAGE must be base, agn, plain or matched"; exit 1 ;; esac
+case "$STAGE" in base|agn|plain|matched|vip) ;; *) echo "STAGE must be base, agn, plain, matched or vip"; exit 1 ;; esac
+[ "$STAGE" != vip ] || [ "$ALGO" = drgrpo ] || { echo "STAGE=vip runs on Dr. GRPO only (ALGO=drgrpo)"; exit 1; }
 if [ "$STAGE" = matched ]; then
   : "${AGN_OUT:?STAGE=matched needs AGN_OUT, the folder of the AGN run that continued the same base stage}"
   [ -d "$AGN_OUT" ] || { echo "ERROR: no folder $AGN_OUT"; exit 1; }
@@ -134,7 +150,7 @@ echo "half=$TRIGGER_HALF" > "$DMARK"
 TRIG="entropy:frac=0.05,window=20,ema=0.1,warm=3${TRIGGER_FORCE:+,force=$TRIGGER_FORCE},half=$TRIGGER_HALF"
 SPEC="screen=4,budget=$((BATCH * G)),ref_g=$G"
 unset GRPO_ADAPTIVE_G GRPO_AG_TRIGGER GRPO_AG_TRIGGER_FILE GRPO_AG_TRIGGER_STOP GRPO_AG_LR_MULT_FILE GRPO_AG_LR_MULT_FEED \
-      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE
+      GRPO_AG_LR_MULT_BETA2 GRPO_MATCHED_CUT_SCHEDULE GRPO_VIP GRPO_VIP_EMBED GRPO_VIP_STATE_DIR
 case "$ALGO" in dapo) AGN_SPEC="$SPEC,std=1,ref_ds=1" ;; *) AGN_SPEC=$SPEC ;; esac
 if [ "$SAMPLER" = two_round ]; then
   AGN_SPEC="$AGN_SPEC,two_round=1"; N_STAGE=$G; FEED="1,two_round=1"   # the algorithms' units; rollout.n stays G
@@ -144,7 +160,7 @@ else
 fi
 N=$G
 OPT=()
-if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
+if [ "$STAGE" != vip ] && { [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; }; then
   export GRPO_AG_TRIGGER=$TRIG GRPO_AG_TRIGGER_FILE=$CK/ag_trigger.json GRPO_AG_LR_MULT_FILE=$CK/lr_mult.txt
   [ "$STAGE" = agn ] || SECOND_MOMENT=""
   OPT=(actor_rollout_ref.actor.optim.optimizer_impl=verl.trainer.ppo.refnorm_adamw actor_rollout_ref.actor.optim.optimizer=LrMultAdamW
@@ -157,6 +173,10 @@ if [ "$STAGE" != plain ] || [ "$AFTER_BASE" = 1 ]; then
     # the matched cut: as plain, with the schedule's factor in place of 1 from the step after the fire step
     matched:*)   export GRPO_AG_LR_MULT_FEED=$FEED GRPO_MATCHED_CUT_SCHEDULE=$CK/lr_schedule.txt ;;
   esac
+fi
+if [ "$STAGE" = vip ]; then   # VIP from step 1: its options, the embeddings, and the predictor's state in the folder
+  export GRPO_VIP="budget=$((BATCH * G)),ref_g=$G,lower=4,upper=16,warmup=$VIP_WARMUP,bandwidth=0.27" \
+         GRPO_VIP_EMBED=$VIP_EMBED GRPO_VIP_STATE_DIR=$CK/vip
 fi
 export VLLM_USE_FLASHINFER_SAMPLER=0
 export TQ_DATA_UPDATE_RESPONSE_TIMEOUT=${TQ_DATA_UPDATE_RESPONSE_TIMEOUT:-600} TQ_STORAGE_HANDSHAKE_TIMEOUT=${TQ_STORAGE_HANDSHAKE_TIMEOUT:-300}
@@ -189,6 +209,8 @@ VAL_BEFORE=True
 RUN=$(basename "$OUT")
 if [ "$STAGE" = agn ] && [ "$SAMPLER" = two_round ]; then
   ANSWERS="4 answers per prompt, then G_q - 4 more per undecided prompt (the two-round sampler)"
+elif [ "$STAGE" = vip ]; then
+  ANSWERS="$N answers per prompt for $VIP_WARMUP updates, then VIP's allocation of $((BATCH * G)) answers (4 to 16 per prompt)"
 else
   ANSWERS="$N answers per prompt"
 fi

@@ -1,7 +1,8 @@
 # Copyright 2024 Bytedance Ltd. and/or its affiliates
 # Modified in 2026 by the AGN authors: AGN (PPOTrainer._agn and the methods next to it, the stop at the plateau detector's
-# fire step in fit, the critic's rows in _update_critic, and the two-round sampler in _add_batch_to_generate and _step_once).
-# See verl/trainer/ppo/agn.py and examples/agn/README.md.
+# fire step in fit, the critic's rows in _update_critic, and the two-round sampler in _add_batch_to_generate and _step_once),
+# and VIP, the allocation baseline (PPOTrainer._vip_first in _add_batch_to_generate, PPOTrainer._vip in _compute_advantage).
+# See verl/trainer/ppo/agn.py, verl/trainer/ppo/vip.py and examples/agn/README.md.
 #
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -1546,6 +1547,8 @@ class PPOTrainer(ABC):
         batch = self._next_train_batch()
         # AGN with the two-round sampler, from the step after the switch: the first round, `screen` answers per prompt
         batch = self._agn_first_round(batch)
+        # VIP (GRPO_VIP), the allocation baseline: each prompt's number of answers, from the predictor
+        batch = self._vip_first(batch)
         self._submit_batch_to_rollout(batch)
 
     def prepare_step(self) -> dict:
@@ -1812,6 +1815,9 @@ class PPOTrainer(ABC):
         # AGN: the plateau detector, and from the step after it fires the answer reallocation and the second-moment
         # correction, on this step's advantages (in place). Nothing happens unless its environment variables are set.
         self._agn(data, batch, metrics)
+        # VIP (GRPO_VIP): its advantages on this step's batch (in place), then the predictor's update. Nothing happens unless
+        # GRPO_VIP is set.
+        self._vip(data, batch, metrics)
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
@@ -2365,6 +2371,206 @@ class PPOTrainer(ABC):
                 flush=True,
             )
             self._ag_logged_on = True
+
+    # ---- VIP, the allocation baseline (GRPO_VIP; verl/trainer/ppo/vip.py) -----------------------------------------------------
+    # The environment variables (examples/agn/run_agn.sh STAGE=vip sets them):
+    #   GRPO_VIP="budget=512,ref_g=8,lower=4,upper=16,warmup=20,bandwidth=median"   VIP from step 1 (vip.parse_spec)
+    #   GRPO_VIP_EMBED=<path>        the training prompts' embeddings (examples/agn/vip_embed.py)
+    #   GRPO_VIP_STATE_DIR=<path>    the predictor's state after each update and each update's plan; a resumed run reads it
+    # Before each update's generation, _vip_first sets every prompt's number of answers (__rollout_n__): G during the warm-up,
+    # VIP's allocation afterwards. After generation, _vip replaces the advantages with VIP's and updates the predictor. VIP runs
+    # on Dr. GRPO without AGN and leaves AdamW unchanged. Metrics are logged under continual/vip_.
+
+    _VIP_AGN_VARS = ("GRPO_ADAPTIVE_G", "GRPO_AG_TRIGGER", "GRPO_AG_TRIGGER_FILE", "GRPO_AG_TRIGGER_STOP", "GRPO_AG_LR_MULT_FILE",
+                     "GRPO_AG_LR_MULT_FEED", "GRPO_AG_LR_MULT_BETA2", "GRPO_MATCHED_CUT_SCHEDULE", "GRPO_AG_CORRECTION")
+
+    def _vip_opts(self):
+        """VIP's options (vip.parse_spec) when GRPO_VIP is set, else None."""
+        spec = os.environ.get("GRPO_VIP", "").strip()
+        if not spec:
+            return None
+        from verl.trainer.ppo.vip import parse_spec
+
+        return parse_spec(spec)
+
+    def _vip_check(self, opts) -> None:
+        """Raises unless this run can make VIP's updates as vip.py states them."""
+        cfg = self.config
+        n_prompts, g = int(cfg.data.train_batch_size), int(opts["ref_g"])
+        actor = cfg.actor_rollout_ref.actor
+        agg_mode = str(getattr(actor, "loss_agg_mode", ""))
+        need = []
+        agn_set = [k for k in self._VIP_AGN_VARS if os.environ.get(k, "").strip()]
+        if agn_set:
+            need.append(f"none of AGN's variables (set: {', '.join(agn_set)})")
+        for k in ("GRPO_VIP_EMBED", "GRPO_VIP_STATE_DIR"):
+            if not os.environ.get(k, "").strip():
+                need.append(k)
+        if str(cfg.algorithm.adv_estimator).lower() != "grpo" or bool(cfg.algorithm.get("norm_adv_by_std_in_grpo", True)):
+            need.append("Dr. GRPO (algorithm.adv_estimator=grpo, algorithm.norm_adv_by_std_in_grpo=False): the allocation is "
+                        "Theorem 5.1's")
+        if agg_mode != "seq-mean-token-sum-norm":
+            need.append(f"Dr. GRPO's loss, which divides by the answers, P G (loss_agg_mode seq-mean-token-sum-norm; got "
+                        f"{agg_mode})")
+        if bool(cfg.algorithm.get("use_kl_in_reward", False)):
+            need.append("no KL penalty in the reward (algorithm.use_kl_in_reward=False)")
+        if self.trainer_mode != "sync" or self.parameter_sync_step != 1:
+            need.append(f"the sync trainer with one update per step (got trainer_mode {self.trainer_mode}, parameter_sync_step "
+                        f"{self.parameter_sync_step})")
+        if int(cfg.actor_rollout_ref.rollout.n) != g:
+            need.append(f"actor_rollout_ref.rollout.n = ref_g = {g} (got {cfg.actor_rollout_ref.rollout.n})")
+        if int(opts["budget"]) != n_prompts * g:
+            need.append(f"budget = data.train_batch_size x ref_g = {n_prompts * g} (got {opts['budget']})")
+        if int(actor.ppo_mini_batch_size) != n_prompts or int(actor.ppo_epochs) != 1:
+            need.append("one optimizer step per update (actor.ppo_mini_batch_size = data.train_batch_size, "
+                        "actor.ppo_epochs = 1)")
+        if self.use_critic:
+            need.append("no critic")
+        if type(self.replay_buffer) is not ReplayBuffer or self.replay_buffer.filter_groups_metric is not None or (
+            self.replay_buffer.sync_refill_failed_groups
+        ):
+            need.append("the built-in sync replay buffer without group filtering or refills (algorithm.filter_groups.enable="
+                        "False, trainer.v1.sampler.sync_refill_failed_groups=False)")
+        if cfg.skip.rollout_tq.enable:
+            need.append("no rollout skip (skip.rollout_tq.enable=False)")
+        if need:
+            raise ValueError("VIP (GRPO_VIP) needs " + "; ".join(need))
+
+    def _vip_predictor(self, opts):
+        """VIP's predictor (vip.VipPredictor), made at the first call from GRPO_VIP_EMBED. A run that resumes before step k > 1
+        continues the predictor's state after step k - 1 from GRPO_VIP_STATE_DIR."""
+        pred = getattr(self, "_vip_pred", None)
+        if pred is not None:
+            return pred
+        from verl.trainer.ppo.vip import VipPredictor, file_md5, load_embeddings, load_state
+
+        path = os.environ.get("GRPO_VIP_EMBED", "").strip()
+        state_dir = os.environ.get("GRPO_VIP_STATE_DIR", "").strip()
+        ids, emb, meta = load_embeddings(path)
+        n_train = len(self.train_dataset) if getattr(self, "train_dataset", None) is not None else None
+        if n_train is not None and n_train > len(ids):
+            raise ValueError(f"VIP: GRPO_VIP_EMBED holds {len(ids)} prompts, fewer than the training set's {n_train}")
+        if n_train is not None and n_train < len(ids):
+            print(f"[vip] WARNING: the training set has {n_train} prompts and GRPO_VIP_EMBED {len(ids)}; the predictor keeps all "
+                  f"{len(ids)}", flush=True)
+        pred = VipPredictor.from_embeddings(ids, emb, opts)
+        off = pred.kernel[np.triu_indices(len(ids), k=1)]
+        step = int(self.global_steps)
+        if step > 1:
+            got = load_state(state_dir, step - 1, pred)
+            how = f"resumed at step {step}: the predictor's state after step {step - 1} ({got}, {pred.updates} updates)"
+        else:
+            how = f"a new predictor at step {step} (prior mean {pred.prior_mean:g})"
+        print(f"[vip] GRPO_VIP={os.environ.get('GRPO_VIP', '').strip()}: {len(ids)} prompts embedded ({path}, md5 "
+              f"{file_md5(path)}, {emb.shape[1]} dimensions, model {meta.get('model', '?')}), bandwidth {pred.bandwidth:.4f} "
+              f"({'the median heuristic' if opts['bandwidth'] == 'median' else 'set'}), kernel between distinct prompts: "
+              f"median {float(np.median(off)):.3f}, 1st and 99th percentiles {float(np.quantile(off, 0.01)):.3f} and "
+              f"{float(np.quantile(off, 0.99)):.3f}; {how}", flush=True)
+        self._vip_pred = pred
+        return pred
+
+    @staticmethod
+    def _vip_plain(v):
+        """A value of a non-tensor column as a plain python value (tensordict may hand it over wrapped in NonTensorData; numpy and
+        torch scalars become python numbers)."""
+        if isinstance(v, NonTensorData):
+            v = v.data
+        return v.item() if hasattr(v, "item") else v
+
+    def _vip_ids(self, batch: TensorDict) -> list[str]:
+        """The update's prompts' ids in the training file, <data_source>_<extra_info.index> (as the checks name them)."""
+        sources = [str(self._vip_plain(x)) for x in list(batch["data_source"])]
+        index = [int(self._vip_plain(x)) for x in list(batch["index"])]
+        return [f"{s}_{i}" for s, i in zip(sources, index, strict=True)]
+
+    def _vip_first(self, batch: TensorDict) -> TensorDict:
+        """VIP, before the update's generation: every prompt's number of answers (vip.step_plan), G during the warm-up and VIP's
+        allocation afterwards. The plan is kept for the update (_vip). Without GRPO_VIP the batch is returned unchanged."""
+        self._vip_now = None
+        opts = self._vip_opts()
+        if opts is None:
+            return batch
+        from verl.trainer.ppo.vip import step_plan
+
+        self._vip_check(opts)
+        step = int(self.global_steps)
+        pred = self._vip_predictor(opts)
+        uids = [str(u) for u in list(batch["uid"])]      # as _submit_batch_to_rollout keys the prompts
+        ids = self._vip_ids(batch)
+        plan = step_plan(pred, uids, ids, step, opts, seed=int(self.config.data.get("seed", 0) or 0))
+        batch["__rollout_n__"] = torch.tensor([plan["n"][u] for u in uids], dtype=torch.int64)
+        batch["__session_offset__"] = torch.zeros(len(uids), dtype=torch.int64)
+        self._vip_now = plan
+        first_vip = not plan["warm"] and not getattr(self, "_vip_logged_alloc", False)
+        if first_vip or not getattr(self, "_vip_logged_plan", False):
+            n = np.array([plan["n"][u] for u in uids])
+            p = np.array([plan["p_hat"][u] for u in uids])
+            counts = {int(k): int(c) for k, c in zip(*np.unique(n, return_counts=True))}
+            what = (f"the warm-up (steps 1 to {opts['warmup']}): {len(uids)} prompts x {opts['ref_g']} answers" if plan["warm"]
+                    else f"VIP's allocation: answers per prompt {counts} (n_q: count)")
+            print(f"[vip] step {step}: {what}, {int(n.sum())} answers of the budget {opts['budget']}; predicted pass rates "
+                  f"{p.min():.3f} to {p.max():.3f} (mean {p.mean():.3f}); {sum(plan['seen'].values())} of {len(uids)} prompts "
+                  f"observed before; ids {ids[0]}, {ids[1]}, ...", flush=True)
+            self._vip_logged_plan = True
+            if not plan["warm"]:
+                self._vip_logged_alloc = True
+        return batch
+
+    def _vip(self, data: DataProto, batch: KVBatchMeta, metrics: dict) -> None:
+        """VIP's update (vip.vip_update) on a batch that holds the answers drawn for this step's plan: the advantages of every
+        prompt's answers, (R_i - mean R) G / n_q, then the predictor's update with the observed pass rates, its state and the
+        plan written to GRPO_VIP_STATE_DIR. The step is AdamW's own."""
+        opts = self._vip_opts()
+        if opts is None:
+            return
+        from verl.trainer.ppo.vip import save_plan, save_state, vip_rows, vip_update
+
+        step = int(self.global_steps)
+        plan = getattr(self, "_vip_now", None)
+        if plan is None or plan["step"] != step:
+            raise RuntimeError(f"VIP: the batch of step {step} was not planned by VIP (PPOTrainer._vip_first)")
+        adv_t = data.batch["advantages"]
+        npm = np.array([not tag.get("is_padding", False) for tag in batch.tags], dtype=bool)
+        if not (len(npm) == len(batch.keys) == adv_t.shape[0]):
+            raise RuntimeError(f"VIP: {len(batch.keys)} keys, {len(npm)} tags and {adv_t.shape[0]} rows")
+        uids, sessions = vip_rows(batch.keys, npm)
+        score = data.batch["token_level_scores"].sum(dim=-1).float().cpu().numpy()
+        rm_t = data.batch["response_mask"].float()
+        adv_new, info, s_vip, s_base, observed = vip_update(uids, sessions, score, npm, plan)
+        ret_t = data.batch["returns"] if "returns" in data.batch.keys() else None
+        same = ret_t is not None and ret_t.data_ptr() == adv_t.data_ptr()
+        new_t = torch.as_tensor(adv_new, dtype=adv_t.dtype, device=adv_t.device).unsqueeze(-1) * rm_t.to(adv_t.dtype)
+        adv_t.copy_(new_t)
+        if ret_t is not None and not same:
+            ret_t.copy_(new_t.to(ret_t.dtype))
+        pred = self._vip_predictor(opts)
+        seen_ids = list(observed)
+        pred.update(seen_ids, [observed[i] for i in seen_ids])
+        state_dir = os.environ.get("GRPO_VIP_STATE_DIR", "").strip()
+        save_state(state_dir, step, pred)
+        save_plan(state_dir, step, plan, observed)
+        self._vip_now = None
+        var_step = s_vip / s_base if s_base > 0.0 else 1.0
+        metrics["continual/vip_on"] = 1
+        metrics["continual/vip_warm"] = int(plan["warm"])
+        metrics["continual/vip_noise_var_ratio"] = var_step
+        metrics["continual/vip_s_vip"] = s_vip
+        metrics["continual/vip_s_base"] = s_base
+        for name in ("groups", "answers", "budget_used", "short", "failed", "rows_kept", "g_min", "g_mean", "g_max", "at_lower",
+                     "at_upper", "mixed", "seen", "pass_mean", "mae", "mae_seen", "mae_unseen"):
+            if info[name] is not None:
+                metrics[f"continual/vip_{name}"] = info[name]
+        metrics["continual/vip_updates"] = pred.updates
+        first_vip = not plan["warm"] and not getattr(self, "_vip_logged_upd_alloc", False)
+        if first_vip or not getattr(self, "_vip_logged_upd", False):
+            mae = "-" if info["mae"] is None else f"{info['mae']:.3f}"
+            print(f"[vip] update {step} ({'warm-up' if plan['warm'] else 'VIP'}): {info['answers']} answers of "
+                  f"{info['budget_used']} planned, {info['rows_kept']} carry a gradient, {info['short']} prompts short, "
+                  f"{info['mixed']} mixed; S^VIP / S^base {var_step:.3f}; predictor error {mae}; the predictor has "
+                  f"{pred.updates} updates, state written to {state_dir}", flush=True)
+            self._vip_logged_upd = True
+            if not plan["warm"]:
+                self._vip_logged_upd_alloc = True
 
     def _agn_critic_on(self) -> bool:
         """AGN on PPO: the critic trains on the answers AGN draws (see _agn_critic_batch)."""

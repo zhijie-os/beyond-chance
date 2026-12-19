@@ -196,6 +196,26 @@ step through `LrMultAdamW`, as it applies AGN's correction, and logs it as `trig
 not hold stops the run. After the run the launcher compares the logged factors with the schedule (`matched_cut.py check`).
 In the log, the line `[agn] GRPO_MATCHED_CUT_SCHEDULE=...` reports the schedule and the first factor.
 
+## VIP, the allocation baseline (`STAGE=vip`)
+
+VIP (Nguyen et al., "Adaptive Rollout Allocation for Online Reinforcement Learning with Verifiable Rewards", ICLR 2026) splits
+the same budget of answers over the prompts of each update to minimise the variance of the gradient, with pass rates predicted
+by a Gaussian process on the prompts' embeddings. `verl/trainer/ppo/vip.py` is our implementation, written from the paper
+(Theorem 5.1, Algorithms 1 and 2). Its docstring lists what the paper leaves open and what the file does. On Dr. GRPO only:
+
+```bash
+python examples/agn/vip_embed.py --train train.parquet --model /models/all-MiniLM-L6-v2 --out train_embed.npz
+MODEL=/models/Qwen3-0.6B-Base TRAIN=train.parquet VAL=val.parquet OUT=runs/drgrpo_vip_s0 ALGO=drgrpo SEED=0 STAGE=vip \
+  VIP_EMBED=train_embed.npz bash examples/agn/run_agn.sh
+```
+
+- From step 1, in a new folder: G = 8 answers per prompt for 20 updates while the predictor learns, then VIP's allocation
+  of the same 512 answers, 4 to 16 per prompt. No detector, no second-moment correction: AdamW as the base algorithm's.
+- The predictor's state after each update and each update's plan are written to `OUT/ckpt/vip/`. A resumed run continues the
+  state of its last step.
+- `tests/trainer/ppo/test_vip_on_cpu.py` tests `vip.py`, the trainer's VIP methods (with a stand-in for torch), the launcher's
+  `STAGE=vip` and the embedding script's text part.
+
 ## Notes
 - `tests/trainer/ppo/test_agn_on_cpu.py` tests `agn.py` (pytest, or `python tests/trainer/ppo/test_agn_on_cpu.py`).
   `tests/trainer/ppo/test_matched_cut_on_cpu.py` tests the matched cut's schedule in the same way, and
